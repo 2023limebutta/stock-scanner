@@ -1,0 +1,54 @@
+name: 장전 리포트 (07:30 선별 · 08:30 예상체결 · 장중 수급)
+
+on:
+  # 1순위: cron-job.org가 정시에 깨움 (TELEGRAM_GITHUB.md 'cron-job.org' 참고)
+  repository_dispatch:
+    types: [premarket]
+  # 2순위(백업): GitHub 자체 예약 — 보통 10~60분 늦게 시작하므로 일부러 일찍 잡음.
+  # 이미 보낸 건 자동으로 건너뜀. 08:30 슬롯은 일찍 시작하면 08:31까지 기다렸다 보냄.
+  schedule:
+    - cron: "30 21 * * 0-4"   # 월~금 06:30 KST → 07:30 메시지(미국장 마감 06:00 이후)
+    - cron: "40 22 * * 0-4"   # 월~금 07:40 KST → 08:30 메시지
+    - cron: "45 23 * * 0-4"   # 월~금 08:45 KST → 장중 1분봉 감시(live) 백업
+    - cron: "45 6 * * 1-5"    # 월~금 15:45 KST → 장마감 시황(close) 백업
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "0730 / 0830 / live(장중 1분봉 감시) / close(장마감 시황) / flow (비우면 시각으로 자동)"
+        default: ""
+      force_run:
+        description: "1 = 휴장일·중복이어도 보내기(테스트)"
+        default: "0"
+
+concurrency:
+  # 장중 감시(live)는 1시간 넘게 돌므로 다른 알림을 막지 않게 따로 줄 세움
+  group: premarket-${{ (github.event.client_payload.slot == 'live' || github.event.inputs.slot == 'live' || github.event.schedule == '45 23 * * 0-4') && 'live' || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install pandas requests
+      - name: 시세·토큰·선별 결과 캐시 복원
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: kis-data-${{ github.run_id }}
+          restore-keys: kis-data-
+      - name: 리포트 생성·전송
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          DART_KEY: ${{ secrets.DART_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SLOT: ${{ github.event.client_payload.slot || github.event.inputs.slot || (github.event.schedule == '30 21 * * 0-4' && '0730') || (github.event.schedule == '40 22 * * 0-4' && '0830') || (github.event.schedule == '45 23 * * 0-4' && 'live') || (github.event.schedule == '45 6 * * 1-5' && 'close') || '' }}
+          FORCE_RUN: ${{ github.event.inputs.force_run }}
+        run: python daily_report.py
