@@ -1,0 +1,340 @@
+"""평일 아침 장전 리포트를 만들어 텔레그램으로 보내는 '화면 없는' 실행 파일.
+
+GitHub Actions(또는 아무 서버의 예약 실행)에서 돌립니다. 필요한 값은 환경변수로:
+  KIS_APP_KEY, KIS_APP_SECRET, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+선택: KIS_ENV(real), DART_KEY
+기준(유지선·폭발 배수·분석 종목수 등)은 앱이 자동으로 만들어 두는 rules.json 을 읽습니다.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+
+APP_DIR = Path(__file__).parent
+sys.path.insert(0, str(APP_DIR))
+KST = timezone(timedelta(hours=9))
+
+
+def now():
+    return datetime.now(KST)
+
+
+def log(*a):
+    print(f"[{now():%H:%M:%S}]", *a, flush=True)
+
+
+def _load(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _save(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, ensure_ascii=False, default=float), encoding="utf-8")
+
+
+def pick_slot():
+    """SLOT 환경변수(cron-job.org가 지정) 우선. 없으면 실행 시각으로 판단."""
+    s = os.environ.get("SLOT", "").strip()
+    if s:
+        return s
+    hm = now().hour * 100 + now().minute
+    if hm < 820:
+        return "0730"
+    if hm < 905:
+        return "0830"
+    if hm >= 1535:
+        return "close"
+    return "flow"
+
+
+def live_loop(client, telegram, tok, chat, saved, data_dir):
+    """장중 1분봉 감시: 매수 신호 → 익절/손절/청산 알림. LIVE_END(기본 1030)까지."""
+    import daytrade as D
+    R = {**D.DT, **(saved.get("rules") or {})}
+    end = os.environ.get("LIVE_END") or R.get("live_end", "1030")
+    picks = saved["dt"]["picks"]
+    if not picks:
+        telegram.send(tok, chat, "📡 장중 감시: 오늘 단타 후보 없음 — 감시 안 함")
+        return
+    st = {p["code"]: {"p": p, "m": None, "pos": None, "n": 0, "last": None, "done": []} for p in picks}
+    telegram.send(tok, chat, f"📡 장중 1분봉 감시 시작 ({now():%H:%M}~{end[:2]}:{end[2:]}) · "
+                  + ", ".join(p["name"] for p in picks))
+
+    def hm():
+        return now().strftime("%H%M")
+
+    while hm() < "0900":
+        time.sleep(15)
+    while hm() < end:
+        t0 = time.time()
+        for code, s in st.items():
+            p = s["p"]
+            try:
+                if s["m"] is None:
+                    s["m"] = client.minute_today(code, now().strftime("%H%M%S"))
+                else:
+                    new = client.minute_chart(code, now().strftime("%H%M%S"))
+                    s["m"] = pd.concat([s["m"], new])
+                    s["m"] = s["m"][~s["m"].index.duplicated(keep="last")].sort_index()
+            except Exception as e:
+                log("1분봉 실패", code, e)
+                continue
+            m = s["m"]
+            if m is None or len(m) < 5:
+                continue
+            bar = m.iloc[-1]
+            pos = s["pos"]
+            if pos:
+                res = None
+                if bar["low"] <= pos["stop"]:
+                    res, px = "🛑 손절", pos["stop"]
+                elif bar["high"] >= pos["target"]:
+                    res, px = "✅ 익절 도달", pos["target"]
+                if res:
+                    ret = (px / pos["entry"] - 1) * 100
+                    telegram.send(tok, chat, f"{res} {now():%H:%M} [{p['name']}] {px:,.0f}원 ({ret:+.1f}%)")
+                    s["done"].append({**pos, "result": res, "ret": ret})
+                    s["pos"], s["last"] = None, time.time()
+                continue
+            if hm() < R["start"] or s["n"] >= R["max_signals"] or (s["last"] and time.time() - s["last"] < 600):
+                continue
+            lv = [x for x, _ in p.get("lines", [])]
+            sm = D.minute_state(m, lv, R)
+            if sm.get("ok") and sm.get("sig"):
+                plan = D.plan_from_signal(sm, R)
+                s["pos"], s["n"] = plan, s["n"] + 1
+                telegram.send(tok, chat,
+                              f"🟢 매수 신호 {plan['time']} [{p['name']}] {plan['kind']} "
+                              f"({plan['basis']} {plan['level']:,.0f})\n"
+                              f"   현재 {plan['entry']:,.0f} → 목표 {plan['target']:,.0f}(+{R['target']:.0f}%) / "
+                              f"손절 {plan['stop']:,.0f}({(plan['stop'] / plan['entry'] - 1) * 100:+.1f}%)\n"
+                              f"   {p['theme']} · {p['role']} · VWAP {sm['vwap']:,.0f}")
+        time.sleep(max(5, 60 - (time.time() - t0)))
+    L = [f"📋 장중 감시 종료 ({now():%H:%M}) — 신호 결과"]
+    for code, s in st.items():
+        for d in s["done"]:
+            L.append(f"· {s['p']['name']} {d['time']} {d['kind']} → {d['result']} {d['ret']:+.1f}%")
+        if s["pos"]:
+            q = s["pos"]
+            L.append(f"· {s['p']['name']} {q['time']} 매수 신호 보유 중 — 목표 {q['target']:,.0f} / 손절 {q['stop']:,.0f}, "
+                     "15:10 전 청산 원칙")
+    if len(L) == 1:
+        L.append("신호 없음")
+    telegram.send(tok, chat, "\n".join(L))
+    hist_path = data_dir / "live_log.json"
+    log_all = _load(hist_path, [])
+    log_all += [{"day": now().strftime("%Y%m%d"), "code": c, **{k: (str(v) if not isinstance(v, (int, float)) else v)
+                 for k, v in d.items()}} for c, s in st.items() for d in s["done"]]
+    _save(hist_path, log_all[-500:])
+
+
+def main():
+    import force as F
+    import premarket as PM
+    import telegram
+    from kis_client import KISClient, expected_price, flow_rank, investor_estimate, is_open_day, program_flow
+    from master import load_master
+    from scanner import pick_universe
+    from store import HistoryStore
+
+    tg_token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+    tg_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not tg_chat:
+        tg_chat = telegram.find_chat_id(tg_token) or ""
+        if not tg_chat:
+            raise RuntimeError("chat id를 찾지 못함: 텔레그램에서 내 봇에게 '안녕'을 보낸 뒤 24시간 안에 다시 실행하세요.")
+        os.environ["TELEGRAM_CHAT_ID"] = tg_chat
+        telegram.send(tg_token, tg_chat, f"✅ 봇 연결 확인\n내 chat id: {tg_chat}\n"
+                      "GitHub Secrets에 TELEGRAM_CHAT_ID 로 넣어 두면 매일 안정적으로 받습니다.")
+
+    data_dir = APP_DIR / "data"
+    client = KISClient(os.environ["KIS_APP_KEY"], os.environ["KIS_APP_SECRET"],
+                       os.environ.get("KIS_ENV", "real"), data_dir)
+    today = now().strftime("%Y%m%d")
+    slot = pick_slot()
+    force_run = os.environ.get("FORCE_RUN") == "1"
+    sent_path = data_dir / "sent.json"
+    sent = _load(sent_path, {})
+    day = sent.setdefault(today, {"slots": []})
+    slot_key = slot if slot != "flow" else f"flow{now():%H}"
+    log("slot", slot, "| 오늘 보낸 것", day["slots"])
+    if slot_key in day["slots"] and not force_run:
+        log("이미 보냄 — 중복 실행 건너뜀")
+        return
+    if "open" not in day:
+        try:
+            day["open"] = is_open_day(client, today)
+        except Exception as e:
+            log("휴장일 조회 실패, 계속 진행:", e)
+            day["open"] = None
+    if day["open"] is False and not force_run:
+        log("오늘은 휴장일 — 전송 안 함")
+        _save(sent_path, sent)
+        return
+
+    picks_path = data_dir / f"picks_{today}.json"
+
+    ctx = {}
+
+    def compute_picks():
+        import box as BX
+        import daytrade as D
+        from force import fit  # noqa
+        cfg = _load(APP_DIR / "rules.json", {})
+        rules = F.merge_rules(cfg.get("rules", {}))
+        dtr = {**D.DT, **cfg.get("dt", {}), "max_price": rules.get("max_price", 0)}
+        sc = {"n": 1000, "mcap": 1000, **cfg.get("scan", {})}
+        log("단타 기준", dtr, "| 종목수", sc["n"], "| 시총", sc["mcap"])
+        stocks, themes = load_master(data_dir)
+        from themes_map import build_primary
+        themes = build_primary(themes, stocks)  # 종목당 대표(주력 사업) 테마 1개
+        ctx["themes"], ctx["stocks"] = themes, stocks
+        univ = pick_universe(stocks, int(sc["n"]), float(sc["mcap"]))
+        store = HistoryStore(client, data_dir, fresh_minutes=180)
+        t0 = time.time()
+        hist, errs = store.get_many(univ, 130, False,
+                                    progress=lambda d, t: log(f"시세 {d}/{t}") if d % 200 == 0 or d == t else None)
+        log(f"시세 {len(hist)}종목, 실패 {len(errs)}, {time.time() - t0:.0f}초")
+        if not hist:
+            raise RuntimeError(f"시세를 하나도 못 받음: {next(iter(errs.values()), '원인 불명')}")
+        try:
+            from us_market import summary
+            us_hot, us_line = summary(client, themes, stocks)
+        except Exception as e:
+            log("미국장 요약 실패", e)
+            us_hot, us_line = set(), ""
+        dt = D.build_picks(client, hist, stocks, themes, us_hot, dtr)
+        # 스윙 후보: 일봉 상승추세 + 박스 돌파/재테스트
+        cap = rules.get("max_price", 0) or 0
+        sw = []
+        for code, r in BX.scan(hist):
+            if cap and r["close"] > cap:
+                continue
+            if D.trend_daily(hist[code])[1]:
+                sw.append({"code": code, "name": stocks.loc[code, "name"] if code in stocks.index else code,
+                           **{k: r[k] for k in ("status", "W", "top", "stop", "target", "chase", "vol_x", "close")}})
+        sw.sort(key=lambda x: ({"retest": 0, "today": 1, "hold": 2}[x["status"]], -x["vol_x"]))
+        out = {"dt": dt, "swing": sw[:3], "us_line": us_line, "rules": dtr}
+        _save(picks_path, out)
+        return out
+
+    def swing_text(sw):
+        if not sw:
+            return ""
+        import box as BX
+        L = ["", "📦 스윙 후보 (일봉 상승추세 + 박스권 돌파)"]
+        for x in sw:
+            ic, lab = BX.STATUS[x["status"]]
+            L.append(f"  {ic} {x['name']}({x['code']}) {x['close']:,.0f}원 · {lab} · 박스 {x['W']}일 상단 {x['top']:,.0f}"
+                     f" · 손절 {x['stop']:,.0f} · 목표 {x['target']:,.0f}")
+        return "\n".join(L)
+
+    if slot == "0730":
+        import daytrade as D
+        res = compute_picks()
+        txt = D.telegram_text(res["dt"], now().strftime("%m/%d %H:%M"), res["us_line"]).replace(
+            "🎯 [단타 후보]", "🎯 [07:30 단타 후보]") + swing_text(res["swing"])
+        telegram.send(tg_token, tg_chat, txt)
+
+    elif slot == "0830":
+        import daytrade as D
+        saved = _load(picks_path, None) or compute_picks()
+        picks = saved["dt"]["picks"]
+        wait_until = now().replace(hour=8, minute=31, second=0, microsecond=0)
+        if picks and now() < wait_until and (wait_until - now()).total_seconds() < 55 * 60:
+            log("08:31까지 대기")
+            time.sleep((wait_until - now()).total_seconds())
+        lines = [f"⏰ [08:30] 단타 후보 예상체결가 ({now():%m/%d %H:%M})", ""]
+        for p in picks:
+            e = None
+            if 830 <= now().hour * 100 + now().minute < 900:
+                try:
+                    e = expected_price(client, p["code"])
+                except Exception as ex:
+                    log("예상체결 실패", p["code"], ex)
+            lines.append(f"[{p['role']}] {p['name']} ({p['theme']}) 전일 {p['prev_close']:,.0f}")
+            lines.append(f"   → {D.gap_plan(p, (e or {}).get('price'), saved.get('rules'))}")
+        if not picks:
+            lines.append("오늘 단타 후보 없음")
+        if now().hour >= 9:
+            lines.append(f"\n⚠ 실행이 늦어져 {now():%H:%M}에 보냄 — 예상체결가 미반영")
+        lines.append("\n※ 규칙 기반 자동 선별 · 투자 권유 아님")
+        telegram.send(tg_token, tg_chat, "\n".join(lines))
+
+    elif slot == "live":
+        live_loop(client, telegram, tg_token, tg_chat, _load(picks_path, None) or compute_picks(), data_dir)
+
+    elif slot == "close":
+        import close_report as CR
+        from dart import Dart
+        from kis_client import index_quote
+        from themes_map import build_primary
+        stocks, raw = load_master(data_dir)
+        prim = build_primary(raw, stocks)
+        idx = {}
+        for nm, cd in (("거래소", "0001"), ("코스닥", "1001")):
+            try:
+                q = index_quote(client, "U", cd)
+                idx[nm] = (q["price"], q["chg"])
+            except Exception as e:
+                log("지수 실패", nm, e)
+        dart = Dart(os.environ.get("DART_KEY", ""), data_dir)
+        txt = CR.build(client, stocks, prim, raw, idx, dart, now().strftime("%Y%m%d"))
+        telegram.send(tg_token, tg_chat, txt)
+
+    else:  # 장중 수급
+        saved = _load(picks_path, {"picks": []})
+        saved["picks"] = saved.get("dt", {}).get("picks", saved.get("picks", []))
+        lines = [f"📡 장중 수급 ({now():%H:%M}) — 외국인·기관은 거래소 추정 가집계, 프로그램은 체결 기준", ""]
+        if saved["picks"]:
+            lines.append("[오늘 선별 종목]")
+            for p in saved["picks"]:
+                try:
+                    pg = program_flow(client, p["code"])
+                    iv = investor_estimate(client, p["code"])
+                except Exception as e:
+                    lines.append(f"· {p['name']}: 조회 실패 {e}")
+                    continue
+                px = f"{pg['price']:,.0f}원 ({pg['chg']:+.2f}%)" if pg.get("price") else ""
+                lines.append(f"· {p['name']} {px}")
+                lines.append(f"   외국인 {iv.get('frgn', 0):+,.0f}주 · 기관 {iv.get('orgn', 0):+,.0f}주 · "
+                             f"프로그램 {pg.get('amt', 0) / 100:+,.1f}억")
+        for who, lab in (("1", "외국인"), ("2", "기관")):
+            try:
+                df = flow_rank(client, who, "0000", 10)
+                col = "frgn" if who == "1" else "orgn"
+                lines.append(f"\n[{lab} 순매수 상위]")
+                lines += [f"{i}. {r['name']} {r[col] / 100:+,.0f}억 ({r['chg']:+.1f}%)"
+                          for i, (_, r) in enumerate(df.iterrows(), 1)]
+            except Exception as e:
+                lines.append(f"\n[{lab}] 조회 실패: {e}")
+        telegram.send(tg_token, tg_chat, "\n".join(lines))
+
+    day["slots"].append(slot_key)
+    _save(sent_path, {k: v for k, v in sent.items() if k >= (now() - timedelta(days=7)).strftime("%Y%m%d")})
+    log("텔레그램 전송 완료", slot_key)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        traceback.print_exc()
+        tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+        if tok and chat:
+            try:
+                import telegram
+                telegram.send(tok, chat, f"❌ 장전 리포트 실패: {e}\n(GitHub Actions 실행 기록 확인)")
+            except Exception:
+                pass
+        sys.exit(1)
