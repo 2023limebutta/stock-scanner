@@ -58,10 +58,10 @@ def pick_slot():
 
 
 def live_loop(client, telegram, tok, chat, saved, data_dir):
-    """장중 1분봉 감시: 매수 신호 → 익절/손절/청산 알림. LIVE_END(기본 1030)까지."""
+    """장중 1분봉 감시: 매수 신호 → 익절/손절/청산 알림. LIVE_END(기본 1450)까지."""
     import daytrade as D
     R = {**D.DT, **(saved.get("rules") or {})}
-    end = os.environ.get("LIVE_END") or R.get("live_end", "1030")
+    end = os.environ.get("LIVE_END") or R.get("live_end", "1450")
     picks = saved["dt"]["picks"]
     if not picks:
         telegram.send(tok, chat, "📡 장중 감시: 오늘 단타 후보 없음 — 감시 안 함")
@@ -296,8 +296,25 @@ def main():
         saved = _load(picks_path, {"picks": []})
         saved["picks"] = saved.get("dt", {}).get("picks", saved.get("picks", []))
         lines = [f"📡 장중 수급 ({now():%H:%M}) — 외국인·기관은 거래소 추정 가집계, 프로그램은 체결 기준", ""]
+        # 지금 주도 테마 (거래대금·상승률 상위 → 대표 테마)
+        try:
+            import live_theme as LT
+            from themes_map import build_primary
+            st_, raw_ = load_master(data_dir)
+            th_ = build_primary(raw_, st_)
+            rk, _ = LT.fetch_ranks(client)
+            brd = LT.board(rk, th_, top=5)
+            if brd:
+                lines.append("⚡ 지금 주도 테마 (거래대금·상승률 상위 기준)")
+                for i, b in enumerate(brd, 1):
+                    lead = b["rows"][0]
+                    lines.append(f"{i}. {b['theme']} · 상위권 {b['n_up']}종목 · 중앙 {b['avg']:+.1f}% · "
+                                 f"대장 {lead['name']} {lead['chg']:+.1f}%")
+                lines.append("")
+        except Exception as e:
+            log("주도 테마 실패", e)
         if saved["picks"]:
-            lines.append("[오늘 선별 종목]")
+            lines.append("[오늘 단타 후보]")
             for p in saved["picks"]:
                 try:
                     pg = program_flow(client, p["code"])

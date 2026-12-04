@@ -14,5 +14,8 @@
   "near_pct": 3.0,
   "max_loss": 7.0
  },
- "scan": {}
+ "scan": {},
+ "dt": {
+  "live_end": "1450"
+ }
 }
