@@ -28,7 +28,7 @@ concurrency:
 jobs:
   report:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 358   # GitHub 한 작업 최대 6시간
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
