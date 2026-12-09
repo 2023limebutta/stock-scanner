@@ -33,3 +33,15 @@ def find_chat_id(token: str) -> str | None:
         if msg.get("chat", {}).get("id"):
             return str(msg["chat"]["id"])
     return None
+
+
+def send_file(token: str, chat_id: str, filename: str, data: bytes, caption: str = "") -> None:
+    """파일(엑셀용 CSV 등)을 대화방에 첨부로 보냄."""
+    if not data:
+        return
+    r = requests.post(API.format(token.strip(), "sendDocument"),
+                      data={"chat_id": str(chat_id).strip(), "caption": caption[:1000]},
+                      files={"document": (filename, data)}, timeout=60)
+    j = r.json()
+    if not j.get("ok"):
+        raise RuntimeError(f"텔레그램 파일 전송 실패: {j.get('description')}")
