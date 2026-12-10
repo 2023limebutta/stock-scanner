@@ -116,3 +116,8 @@ GitHub 저장소에 `themes_map.py`, `daily_report.py`, `analyzer.py` 를 새로
 - 올릴 파일: `close_report.py`(새 파일), `daily_report.py`, `.github/workflows/premarket.yml`
 - cron-job.org 작업 추가: 이름 '장마감 시황', 월~금 15:40, 본문 `{"event_type":"premarket","client_payload":{"slot":"close"}}`
 - (선택) DART 공시 제목도 넣으려면 opendart.fss.or.kr 에서 무료 키 발급 → GitHub Secrets 에 `DART_KEY` 추가
+
+## 업데이트: 🇺🇸 미장 리포트 (화~토 07:00)
+- 새 파일: `fib.py`, `us_data.py`, `us_report.py`, `us_sectors.csv`, `us_etfs.csv` / 덮어쓰기: `daily_report.py`, `app.py`, `.github/workflows/premarket.yml`
+- cron-job.org 작업 추가: '미장 리포트', 화~토 07:00, 본문 `{"event_type":"premarket","client_payload":{"slot":"us"}}`
+- 섹터·종목 바꾸기: `us_sectors.csv` (etf, exch, sector, holdings=띄어쓰기로 구분한 티커)

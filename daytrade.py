@@ -36,6 +36,8 @@ DT = {
     "start": "0905",        # 장중 신호 시작 (시초 3~5분 흔들림 피함)
     "end": "1500",
     "box_n": 15, "box_pct": 2.5, "near_pct": 0.4, "vol_x": 2.0,
+    "lead_r5": 5.0,         # 가점: 5일 수익률 하한 %
+    "lead_hi": 15.0,        # 가점: 60일 고점 대비 몇 % 안
     "max_signals": 3,       # 종목당 하루 최대 매수 신호
     "live_end": "1450",     # 장중 감시 끝 (GitHub 작업은 최대 6시간 → 08:57 시작이면 14:50이 한계)
 }
@@ -121,6 +123,14 @@ def chart_check(df: pd.DataFrame, wk: pd.DataFrame | None, rules: dict | None = 
         if gap <= 3:
             notes.append(f"지지 {sup[0]:,.0f}(-{gap:.1f}%) 바로 아래 ✔")
             pts += 1
+    # 리딩방 픽 공통점(2026-11 분석): 최근 5일 +5% 이상 강세 + 60일 고점 -15% 이내
+    if len(df) >= 62:
+        r5 = (c / df["close"].iloc[-6] - 1) * 100
+        hi60 = df["high"].iloc[-61:-1].max()
+        to_hi = (c / hi60 - 1) * 100 if hi60 else -99
+        if r5 >= R.get("lead_r5", 5.0) and to_hi >= -R.get("lead_hi", 15.0):
+            notes.append(f"리딩방형 ✔ (5일 {r5:+.0f}%, 60일 고점 {to_hi:+.0f}%)")
+            pts += 1
     h, l, o = df["high"].iloc[-1], df["low"].iloc[-1], df["open"].iloc[-1]
     if h > l and (h - max(o, c)) / (h - l) > 0.5:
         notes.append("전일 긴 윗꼬리 — 매도 물량 주의")
@@ -176,7 +186,8 @@ def gap_plan(p: dict, exp_price: float | None, rules=None) -> str:
     return s + f"정상 범위 — 1분봉 눌림 매수 신호 대기{tail}"
 
 
-def telegram_text(res: dict, now_str: str, us_line: str = "") -> str:
+def telegram_text(res: dict, now_str: str, us_line: str = "", cfg: dict | None = None) -> str:
+    import sizing as SZ
     L = [f"🎯 [단타 후보] {now_str}", "전일 대금 유입 주도 테마 → 대장·2등 (당일 매수·당일 매도)",
          "※ 가격은 모두 '전일 정규장 종가' 기준 — 지금 앱의 현재가(넥스트레이드 08:00~ 포함)와 다름", ""]
     if us_line:
@@ -196,7 +207,12 @@ def telegram_text(res: dict, now_str: str, us_line: str = "") -> str:
             if p["res"]:
                 sr.append(f"저항 {p['res']:,.0f}")
             L.append(f"     {' / '.join(sr) or 'S/R 없음'} · 목표 +2% {p['target']:,.0f} · 손절 −1.5% {p['stop']:,.0f}")
-            L.append(f"     {' · '.join(p['notes'][:3])}")
+            L.append(f"     {' · '.join(p['notes'][:4])}")
+            try:
+                L.append("     " + SZ.short_line(SZ.make_plan(p["prev_close"], p["stop"], target=p["target"], rules=cfg), cfg)
+                         .replace("💰 ", "💰 전일 종가 진입 시 "))
+            except Exception:
+                pass
         L.append("")
     L.append("⏱ 9:05부터 1분봉 눌림·박스 돌파 신호를 따로 보냅니다 (장중 감시 실행 시)")
     L.append("※ 규칙 기반 자동 선별 · 투자 권유 아님")

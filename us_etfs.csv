@@ -1,0 +1,114 @@
+symbol,exch,name
+SPY,AMS,SPDR S&P 500
+VOO,AMS,Vanguard S&P 500
+IVV,AMS,iShares Core S&P 500
+QQQ,NAS,Invesco QQQ
+QQQM,NAS,Invesco Nasdaq 100
+DIA,AMS,SPDR Dow Jones
+IWM,AMS,iShares Russell 2000
+VTI,AMS,Vanguard Total Stock
+RSP,AMS,Invesco S&P 500 Equal Weight
+MDY,AMS,SPDR S&P MidCap 400
+XLK,AMS,Technology Select Sector
+XLF,AMS,Financial Select Sector
+XLV,AMS,Health Care Select Sector
+XLE,AMS,Energy Select Sector
+XLI,AMS,Industrial Select Sector
+XLY,AMS,Consumer Discretionary Select
+XLP,AMS,Consumer Staples Select
+XLU,AMS,Utilities Select Sector
+XLB,AMS,Materials Select Sector
+XLRE,AMS,Real Estate Select Sector
+XLC,AMS,Communication Services Select
+SMH,NAS,VanEck Semiconductor
+SOXX,NAS,iShares Semiconductor
+IGV,AMS,iShares Expanded Tech-Software
+XBI,AMS,SPDR S&P Biotech
+IBB,NAS,iShares Biotechnology
+ITA,AMS,iShares US Aerospace & Defense
+XAR,AMS,SPDR S&P Aerospace & Defense
+URA,AMS,Global X Uranium
+URNM,AMS,Sprott Uranium Miners
+NLR,AMS,VanEck Uranium and Nuclear
+TAN,NAS,Invesco Solar
+ICLN,NAS,iShares Global Clean Energy
+GDX,AMS,VanEck Gold Miners
+GDXJ,AMS,VanEck Junior Gold Miners
+GLD,AMS,SPDR Gold Shares
+IAU,AMS,iShares Gold Trust
+SLV,AMS,iShares Silver Trust
+SIL,AMS,Global X Silver Miners
+COPX,AMS,Global X Copper Miners
+LIT,AMS,Global X Lithium & Battery Tech
+REMX,AMS,VanEck Rare Earth and Strategic Metals
+XME,AMS,SPDR S&P Metals & Mining
+USO,AMS,United States Oil Fund
+UNG,AMS,United States Natural Gas Fund
+XOP,AMS,SPDR S&P Oil & Gas Exploration
+OIH,AMS,VanEck Oil Services
+KRE,AMS,SPDR S&P Regional Banking
+KBE,AMS,SPDR S&P Bank
+XHB,AMS,SPDR S&P Homebuilders
+ITB,AMS,iShares US Home Construction
+XRT,AMS,SPDR S&P Retail
+JETS,AMS,US Global Jets
+UFO,AMS,Procure Space
+ARKX,AMS,ARK Space Exploration
+ARKK,AMS,ARK Innovation
+ARKG,AMS,ARK Genomic Revolution
+QTUM,NAS,Defiance Quantum
+BOTZ,NAS,Global X Robotics & AI
+ROBO,AMS,ROBO Global Robotics
+AIQ,NAS,Global X Artificial Intelligence
+CIBR,NAS,First Trust Cybersecurity
+HACK,AMS,Amplify Cybersecurity
+SKYY,NAS,First Trust Cloud Computing
+FDN,AMS,First Trust Dow Jones Internet
+PAVE,AMS,Global X US Infrastructure
+GRID,NAS,First Trust Smart Grid Infrastructure
+DRIV,NAS,Global X Autonomous & EV
+KWEB,AMS,KraneShares China Internet
+FXI,AMS,iShares China Large-Cap
+MCHI,NAS,iShares MSCI China
+EWJ,AMS,iShares MSCI Japan
+EWY,AMS,iShares MSCI South Korea
+EWT,AMS,iShares MSCI Taiwan
+INDA,BAT,iShares MSCI India
+EWZ,AMS,iShares MSCI Brazil
+EWG,AMS,iShares MSCI Germany
+EFA,AMS,iShares MSCI EAFE
+EEM,AMS,iShares MSCI Emerging Markets
+VEA,AMS,Vanguard Developed Markets
+VWO,AMS,Vanguard Emerging Markets
+TLT,NAS,iShares 20+ Year Treasury
+IEF,NAS,iShares 7-10 Year Treasury
+SHY,NAS,iShares 1-3 Year Treasury
+HYG,AMS,iShares High Yield Corporate
+LQD,AMS,iShares Investment Grade Corporate
+TIP,AMS,iShares TIPS Bond
+VNQ,AMS,Vanguard Real Estate
+SCHD,AMS,Schwab US Dividend Equity
+VIG,AMS,Vanguard Dividend Appreciation
+DVY,NAS,iShares Select Dividend
+VUG,AMS,Vanguard Growth
+VTV,AMS,Vanguard Value
+MTUM,BAT,iShares MSCI USA Momentum
+QUAL,BAT,iShares MSCI USA Quality
+USMV,BAT,iShares MSCI USA Min Vol
+IWF,AMS,iShares Russell 1000 Growth
+IWD,AMS,iShares Russell 1000 Value
+SPHB,AMS,Invesco S&P 500 High Beta
+IPO,AMS,Renaissance IPO
+MOAT,BAT,VanEck Morningstar Wide Moat
+PPA,AMS,Invesco Aerospace & Defense
+DBA,AMS,Invesco DB Agriculture
+MOO,BAT,VanEck Agribusiness
+WOOD,NAS,iShares Global Timber
+PHO,NAS,Invesco Water Resources
+SOCL,NAS,Global X Social Media
+ESPO,NAS,VanEck Video Gaming
+HERO,NAS,Global X Video Games
+IHI,AMS,iShares US Medical Devices
+XPH,AMS,SPDR S&P Pharmaceuticals
+PBW,AMS,Invesco WilderHill Clean Energy
+FAN,AMS,First Trust Global Wind Energy

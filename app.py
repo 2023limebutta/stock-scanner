@@ -808,7 +808,7 @@ def theme_card(r, watched):
             st.rerun()
 
 
-t_dt, t_live, t_scan, t_anal, t_force, t_box, t_pre, t_us, t_flow, t_rank, t_bt, t_help = st.tabs(["🎯 단타", "⚡ 실시간 테마", "STEP 1 · 수급 테마 검색", "STEP 2 · 종목 분석", "◆ 세력 흔적 스캔 · 매집 각인", "📦 박스권 돌파", "⏰ 장전 08:30", "🇺🇸 전날 미국장", "📡 장중 수급", "🔥 테마 순위", "백테스트", "사용법"])
+t_dt, t_usm, t_live, t_scan, t_anal, t_force, t_box, t_pre, t_us, t_flow, t_rank, t_bt, t_help = st.tabs(["🎯 단타", "🇺🇸 미장", "⚡ 실시간 테마", "STEP 1 · 수급 테마 검색", "STEP 2 · 종목 분석", "◆ 세력 흔적 스캔 · 매집 각인", "📦 박스권 돌파", "⏰ 장전 08:30", "🇺🇸 전날 미국장", "📡 장중 수급", "🔥 테마 순위", "백테스트", "사용법"])
 
 # ================= 테마 순위 (알파스퀘어식) =================
 with t_rank:
@@ -1301,6 +1301,12 @@ def dt_detail(p):
     import daytrade as D
     st.subheader(f"{p['name']} ({p['code']}) · {p['theme']} {p['role']}")
     st.caption(" · ".join(p["notes"]))
+    try:
+        import sizing as SZ
+        st.markdown(SZ.short_line(SZ.make_plan(p["prev_close"], p["stop"], target=p["target"], rules=cfg), cfg)
+                    .replace("💰 ", "💰 전일 종가 진입 시 ").replace("\n     ", "  \n"))
+    except Exception:
+        pass
     d = S["dt"]["hist"].get(p["code"])
     if d is not None and len(d):
         dd = d.copy()
@@ -1403,6 +1409,107 @@ with t_dt:
                             dt_detail(p)
     else:
         st.caption("버튼을 누르면 만듭니다. 텔레그램 07:30 메시지와 같은 방식입니다.")
+
+
+# ================= 🇺🇸 미장 (지수 → 섹터 ETF → 종목, 스윙) =================
+@st.dialog("미장 종목 · 일봉 SJ2 + 마스 피보", width="large")
+def us_detail(sym):
+    import us_report as UR
+    R_ = S["usm"]
+    a = R_["stocks"][sym]
+    d = R_["data"][sym][0].copy()
+    st.subheader(f"{'⭐ ' if a['star'] else ''}{sym}  ${a['close']:,.2f}  ({a['d1']:+.2f}%)")
+    st.caption(f"1주 {a['w1']:+.1f}% · 1개월 {a['m1']:+.1f}% · {a['trend_txt']}")
+    for n_ in (5, 20, 60, 120):
+        d[f"ma{n_}"] = d["close"].rolling(n_).mean()
+    c = a["close"]
+    lv = [(v, nm, "#c62828" if "주봉" in nm else "#e6a500", "solid" if "기준선" in nm else "dot") for v, nm in a["lines"]]
+    if a["fib"] and a["fib"]["channel"]:
+        for k, v in a["fib"]["channel"]["levels"].items():
+            if 0.85 * c < v < 1.18 * c:
+                lv.append((v, f"피보 {k}", "#1565c0", "dash"))
+    if a["box"]:
+        lv.append((a["box"]["top"], "박스 상단", "#ff6d00", "solid"))
+    chart(d.tail(150), 330, lv)
+    sup_s = f"{a['sup']:,.2f}" if a["sup"] else "-"
+    res_s = f"{a['res']:,.2f}" if a["res"] else "-"
+    box_s = f"돌파·재테스트 (상단 {a['box']['top']:,.2f})" if a["box"] else "없음"
+    fb = " (최근 5일 레벨 돌파↑)" if a.get("fib_break") else ""
+    st.markdown(f"- **SJ2**: 지지 {sup_s} / 저항 {res_s}\n- **피보**: {a['fib_txt'] or '세트 없음'}{fb}\n- **박스**: {box_s}")
+    st.markdown(UR.plan_line(UR.us_plan(a, cfg.get("sizing_us", {}))).replace("\n     ", "  \n"))
+    if a["fib"] and a["fib"]["last"]:
+        s_ = a["fib"]["last"]
+        st.caption(f"피보 세트 {s_['no']}: 첫고점 {s_['first_high'][0]:%Y-%m} {s_['first_high'][1]:,.2f} · "
+                   f"변곡 {s_['inflection'][0]:%Y-%m} {s_['inflection'][1]:,.2f} · 꼭지 {s_['top'][0]:%Y-%m} {s_['top'][1]:,.2f}"
+                   + (" (확인중)" if s_["conf"] else ""))
+
+
+with t_usm:
+    import us_report as UR
+    st.markdown("<div class='ptitle'>🇺🇸 미장 · 지수 → 섹터 ETF → 종목</div>", unsafe_allow_html=True)
+    st.caption("미국장 마감 기준 스윙 참고. 종목마다 일봉 추세 · SJ2 지지/저항 · 마스 피보나치 채널 · 박스권 돌파. "
+               "⭐ = 상승추세 + (박스 돌파·재테스트 또는 피보 레벨 돌파). 텔레그램 07:00 리포트와 같은 계산.")
+    if st.button("🇺🇸 미장 리포트 만들기 (1~2분)", type="primary", width="stretch", key="us_go"):
+        with st.spinner("미국 지수·섹터 ETF·종목 일봉/주봉 받는 중…"):
+            S["usm"] = UR.build(client, demo=cfg.get("mode", "demo") == "demo")
+    USM = S.get("usm")
+    if USM and USM["session"] is not None:
+        sb = USM["sectors"]
+        idx = sb[sb["index"]]
+        st.markdown("<div class='lock'>" + "".join(
+            f"<span>{r.sector} <b class='{'up' if r.d1 > 0 else 'dn'}'>{r.d1:+.2f}%</b></span>" for r in idx.itertuples())
+            + f"<span>{USM['session']:%m/%d} 마감</span></div>", unsafe_allow_html=True)
+        sec = sb[~sb["index"]].sort_values("d1", ascending=False)
+        per = st.segmented_control("섹터 정렬", ["1일", "1주", "1개월"], default="1일", key="us_per") or "1일"
+        col_ = {"1일": "d1", "1주": "w1", "1개월": "m1"}[per]
+        sec = sec.sort_values(col_, ascending=False)
+        pick = st.selectbox("섹터", [f"{r.sector} ({r.etf}) {getattr(r, col_):+.2f}%" for r in sec.itertuples()],
+                            key="us_sec")
+        row = sec.iloc[[f"{r.sector} ({r.etf}) {getattr(r, col_):+.2f}%" for r in sec.itertuples()].index(pick)]
+        cards = []
+        for h in row["holdings"]:
+            a = USM["stocks"].get(h)
+            if a:
+                cards.append((h, a))
+        cards.sort(key=lambda x: -x[1]["d1"])
+        stars = sorted([(s_, a) for s_, a in USM["stocks"].items() if a["star"]], key=lambda x: -x[1]["d1"])
+        for title, lst in ((f"{row['sector']} 종목", cards), ("⭐ 전체 섹터 중 차트 조건 충족", stars[:12])):
+            st.markdown(f"<div class='sec'>{title}</div>", unsafe_allow_html=True)
+            for i in range(0, len(lst), 3):
+                cols = st.columns(3)
+                for colx, (sym, a) in zip(cols, lst[i:i + 3]):
+                    k = "Ffire" if a["star"] else "Fhold" if a["trend"] else "Fwatch"
+                    chips = [x for x in (a["sup"] and f"지지 {a['sup']:,.2f}", a["res"] and f"저항 {a['res']:,.2f}",
+                                         a["box"] and "📦 박스", a.get("fib_break") and "피보 돌파↑") if x]
+                    with colx, st.container(key=f"card_{k}_us_{title[:2]}_{sym}"):
+                        st.markdown(
+                            f"<div class='fc-top'><span class='fpill f-{'fire' if k == 'Ffire' else 'hold' if k == 'Fhold' else 'watch'}'>"
+                            f"{'⭐ ' if a['star'] else ''}{'상승추세' if a['trend'] else '추세 약함'}</span></div>"
+                            f"<div class='sc-name'>{sym}</div>"
+                            f"<div class='sc-px'>${a['close']:,.2f}{pct_html(a['d1'], 2)}</div>"
+                            f"<div class='sc-chips'>{''.join(f'<span>{x}</span>' for x in chips)}</div>"
+                            f"<div class='flags'>{a['fib_txt']}</div>", unsafe_allow_html=True)
+                        if st.button("상세", key=f"usb_{title[:2]}_{sym}"):
+                            us_detail(sym)
+    elif USM:
+        st.error("미국 시세를 받지 못했습니다. 한투 계정의 해외주식 시세 권한을 확인하세요.")
+    with st.expander("📈 미국 ETF 상승·하락 TOP20 (레버리지·인버스·커버드콜·버퍼·크립토 제외)"):
+        st.caption("한투 미국 종목 마스터의 ETF 전체(약 3~4천 개)를 훑어서 3~5분 걸립니다. 데모 모드는 대표 ETF 110여 개.")
+        if st.button("ETF TOP20 계산", key="us_etf_go"):
+            with st.spinner("ETF 시세 받는 중…"):
+                S["us_etf"] = UR.etf_top(client, APP_DIR / "data", demo=cfg.get("mode", "demo") == "demo")
+        ET = S.get("us_etf")
+        if ET is not None and len(ET["table"]):
+            pp = st.segmented_control("기간", ["1일", "1주", "1개월"], default="1일", key="us_etf_p") or "1일"
+            cc = {"1일": "d1", "1주": "w1", "1개월": "m1"}[pp]
+            t_ = ET["table"].dropna(subset=[cc]).sort_values(cc, ascending=False)
+            show = lambda x: x[["symbol", "name", cc, "close"]].rename(
+                columns={"symbol": "티커", "name": "이름", cc: f"{pp} %", "close": "종가($)"}).round(2)
+            c1, c2 = st.columns(2)
+            c1.markdown("**🔼 상승 TOP20**")
+            c1.dataframe(show(t_.head(20)), hide_index=True, width="stretch")
+            c2.markdown("**🔽 하락 TOP20**")
+            c2.dataframe(show(t_.tail(20).iloc[::-1]), hide_index=True, width="stretch")
 
 
 # ================= ⚡ 실시간 주도 테마 =================
