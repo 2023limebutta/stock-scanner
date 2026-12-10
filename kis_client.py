@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import os
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -150,10 +151,17 @@ class KISClient:
 
     def minute_chart(self, code: str, hhmmss: str) -> pd.DataFrame:
         """당일 1분봉 — hhmmss 이전 30개 (FHKST03010200)."""
-        j = self.get("/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice", "FHKST03010200",
-                     {"FID_ETC_CLS_CODE": "", "FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code,
-                      "FID_INPUT_HOUR_1": hhmmss, "FID_PW_DATA_INCU_YN": "Y"})
-        rows = [r for r in (j.get("output2") or []) if r.get("stck_cntg_hour")]
+        rows = []
+        for mk in self._mkts():
+            try:
+                j = self.get("/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice", "FHKST03010200",
+                             {"FID_ETC_CLS_CODE": "", "FID_COND_MRKT_DIV_CODE": mk, "FID_INPUT_ISCD": code,
+                              "FID_INPUT_HOUR_1": hhmmss, "FID_PW_DATA_INCU_YN": "Y"})
+            except KISError:
+                continue
+            rows = [r for r in (j.get("output2") or []) if r.get("stck_cntg_hour") and _num(r.get("stck_prpr")) > 0]
+            if rows:
+                break
         if not rows:
             return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
         df = pd.DataFrame({
@@ -208,10 +216,23 @@ class KISClient:
         }).set_index("date").sort_index()
         return df[df["close"] > 0]
 
+    def _mkts(self):
+        """현재가·분봉은 증권사 앱과 같은 '통합'(KRX+넥스트레이드, UN) 시세를 먼저 쓰고, 안 되면 KRX(J)."""
+        first = os.environ.get("KIS_MARKET", "UN")
+        return [first] + [m for m in ("UN", "J") if m != first]
+
     def price(self, code: str) -> dict:
-        j = self.get("/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
-                     {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
-        return j.get("output") or {}
+        for mk in self._mkts():
+            try:
+                j = self.get("/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
+                             {"FID_COND_MRKT_DIV_CODE": mk, "FID_INPUT_ISCD": code})
+            except KISError:
+                continue
+            o = j.get("output") or {}
+            if _num(o.get("stck_prpr")) > 0:
+                o["_mkt"] = mk
+                return o
+        return {}
 
     def investor(self, code: str) -> pd.DataFrame:
         """최근 약 30거래일 투자자별(개인/외국인/기관) 순매수."""

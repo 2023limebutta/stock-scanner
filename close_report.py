@@ -121,7 +121,7 @@ def build(client, stocks, themes, raw_themes, idx: dict, dart=None, day: str | N
         for t, c in cnt.items():
             names = [top.loc[top["code"] == x, "name"].iloc[0] for x, tt in grp.items() if tt == t]
             L.append(f"• {t} {c}종목: {', '.join(names[:6])}")
-    L += ["", f"📈 상승률 TOP{len(top)} (관리종목·우선주·스팩 제외, 정규장 기준)", ""]
+    L += ["", f"📈 상승률 TOP{len(top)} (관리종목·우선주·스팩 제외, KRX 정규장 기준 — 시간외·넥스트레이드 제외)", ""]
     for i, r in top.iterrows():
         code = r["code"]
         biz = ""

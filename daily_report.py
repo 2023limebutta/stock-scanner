@@ -58,44 +58,17 @@ def pick_slot():
 
 
 def live_loop(client, telegram, tok, chat, saved, data_dir):
-    """장중 1분봉 감시: 매수 신호 → 익절/손절/청산 알림. LIVE_END(기본 1450)까지.
-
-    + 리딩방 오더: 전날 저녁~아침에 내 봇에게 전달한 오더 글을 읽어 매수가·매도가·컷 도달 알림
-    + 끝나면 📒 장부(ledger.json)에 기록 → 손절 %별 누적 손익 + 이번 달 CSV 파일 전송
-    """
+    """장중 1분봉 감시: 매수 신호 → 익절/손절/청산 알림. LIVE_END(기본 1450)까지."""
     import daytrade as D
-    import ledger as LG
-    import orders as O
     R = {**D.DT, **(saved.get("rules") or {})}
-    cfg = _load(APP_DIR / "rules.json", {})
-    LG.LG.update(cfg.get("ledger", {}))
     end = os.environ.get("LIVE_END") or R.get("live_end", "1450")
     picks = saved["dt"]["picks"]
-
-    # 리딩방 오더 읽기
-    watches = []
-    try:
-        from master import load_master
-        stocks, _ = load_master(data_dir)
-        txt = O.fetch_from_bot(tok, chat, hours=float(cfg.get("orders_hours", 20)))
-        for o in O.parse(txt, stocks):
-            watches.append(O.Watch(o, default_stop=LG.LG["stops"][2] if len(LG.LG["stops"]) > 2 else 3.0))
-    except Exception as e:
-        log("오더 읽기 실패", e)
-    if watches:
-        telegram.send(tok, chat, f"📨 리딩방 오더 {len(watches)}건 감시 (매수가·매도가·컷 도달 시 알림)\n"
-                      + "\n".join("· " + O.describe(w.o) for w in watches))
-
-    if not picks and not watches:
-        telegram.send(tok, chat, "📡 장중 감시: 오늘 단타 후보·오더 없음 — 감시 안 함")
+    if not picks:
+        telegram.send(tok, chat, "📡 장중 감시: 오늘 단타 후보 없음 — 감시 안 함")
         return
-    st = {p["code"]: {"p": p, "pos": None, "n": 0, "last": None, "done": []} for p in picks}
-    codes = list(dict.fromkeys([p["code"] for p in picks] + [w.o["code"] for w in watches]))
-    mc: dict = {c: None for c in codes}       # 종목별 오늘 1분봉
-    seen: dict = {id(w): "" for w in watches}  # 오더별 마지막으로 본 봉 시각
-    if picks:
-        telegram.send(tok, chat, f"📡 장중 1분봉 감시 시작 ({now():%H:%M}~{end[:2]}:{end[2:]}) · "
-                      + ", ".join(p["name"] for p in picks))
+    st = {p["code"]: {"p": p, "m": None, "pos": None, "n": 0, "last": None, "done": []} for p in picks}
+    telegram.send(tok, chat, f"📡 장중 1분봉 감시 시작 ({now():%H:%M}~{end[:2]}:{end[2:]}) · "
+                  + ", ".join(p["name"] for p in picks))
 
     def hm():
         return now().strftime("%H%M")
@@ -104,29 +77,19 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
         time.sleep(15)
     while hm() < end:
         t0 = time.time()
-        for code in codes:
-            try:
-                if mc[code] is None:
-                    mc[code] = client.minute_today(code, now().strftime("%H%M%S"))
-                else:
-                    new = client.minute_chart(code, now().strftime("%H%M%S"))
-                    m2 = pd.concat([mc[code], new])
-                    mc[code] = m2[~m2.index.duplicated(keep="last")].sort_index()
-            except Exception as e:
-                log("1분봉 실패", code, e)
-        # 리딩방 오더 감시
-        for w in watches:
-            m = mc.get(w.o["code"])
-            if m is None or not len(m):
-                continue
-            for ts, bar in m[m.index.strftime("%H:%M") >= seen[id(w)]].iterrows():
-                for msg in w.step(ts.strftime("%H:%M"), bar):
-                    telegram.send(tok, chat, msg)
-                seen[id(w)] = ts.strftime("%H:%M")
-        # 프로그램 단타 후보
         for code, s in st.items():
             p = s["p"]
-            m = mc.get(code)
+            try:
+                if s["m"] is None:
+                    s["m"] = client.minute_today(code, now().strftime("%H%M%S"))
+                else:
+                    new = client.minute_chart(code, now().strftime("%H%M%S"))
+                    s["m"] = pd.concat([s["m"], new])
+                    s["m"] = s["m"][~s["m"].index.duplicated(keep="last")].sort_index()
+            except Exception as e:
+                log("1분봉 실패", code, e)
+                continue
+            m = s["m"]
             if m is None or len(m) < 5:
                 continue
             bar = m.iloc[-1]
@@ -153,11 +116,10 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                 telegram.send(tok, chat,
                               f"🟢 매수 신호 {plan['time']} [{p['name']}] {plan['kind']} "
                               f"({plan['basis']} {plan['level']:,.0f})\n"
-                              f"   현재 {plan['entry']:,.0f} → 목표 {plan['target']:,.0f}(+{R['target']:.0f}%) / "
+                              f"   {plan['time']} 1분봉 종가 {plan['entry']:,.0f} → 목표 {plan['target']:,.0f}(+{R['target']:.0f}%) / "
                               f"손절 {plan['stop']:,.0f}({(plan['stop'] / plan['entry'] - 1) * 100:+.1f}%)\n"
                               f"   {p['theme']} · {p['role']} · VWAP {sm['vwap']:,.0f}")
         time.sleep(max(5, 60 - (time.time() - t0)))
-
     L = [f"📋 장중 감시 종료 ({now():%H:%M}) — 신호 결과"]
     for code, s in st.items():
         for d in s["done"]:
@@ -167,66 +129,11 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
             L.append(f"· {s['p']['name']} {q['time']} 매수 신호 보유 중 — 목표 {q['target']:,.0f} / 손절 {q['stop']:,.0f}, "
                      "15:10 전 청산 원칙")
     if len(L) == 1:
-        L.append("프로그램 신호 없음")
-
-    # 📒 장부 기록
-    today = now().strftime("%Y%m%d")
-    rows = []
-    for code, s in st.items():
-        m = mc.get(code)
-        if m is None or not len(m):
-            continue
-        for d in s["done"] + ([s["pos"]] if s["pos"] else []):
-            own = round((1 - d["stop"] / d["entry"]) * 100, 2)
-            ev = LG.evaluate(m, d["time"], d["entry"], R["target"], sorted(set(LG.LG["stops"]) | {own}),
-                             include_entry_bar=True)
-            rows.append(LG.row(today, code, s["p"]["name"], "프로그램", f"{s['p']['role']}·{d['kind']}", ev,
-                               {"theme": s["p"]["theme"], "own_cut_pct": own, "own_result": ev["scen"][own]["result"],
-                                "own_ret": ev["scen"][own]["ret"]}))
-    for w in watches:
-        m = mc.get(w.o["code"])
-        if not w.entry or m is None or not len(m):
-            continue
-        o = w.o
-        tp = (o["sells"][0] / o["buy"] - 1) * 100 if o["sells"] else LG.LG["target"]
-        stops = list(LG.LG["stops"])
-        own = round((1 - o["cut"] / o["buy"]) * 100, 2) if o["cut"] and o["cut"] < o["buy"] else None
-        if own and own not in stops:
-            stops.append(own)
-        ev = LG.evaluate(m, w.entry[0], o["buy"], tp, stops)
-        extra = {"target_pct": round(tp, 2), "own_cut_pct": own or "",
-                 "own_result": ev["scen"][own]["result"] if own else "컷 없음",
-                 "own_ret": ev["scen"][own]["ret"] if own else "", "order": o["raw"]}
-        rows.append(LG.row(today, o["code"], o["name"], "리딩방", "오더 " + ("돌파" if w.breakout else "눌림"), ev, extra))
-    book_path = data_dir / "ledger.json"
-    book = _load(book_path, [])
-    book = [r for r in book if r.get("day") != today] + rows   # 같은 날 다시 돌려도 중복 안 됨
-    _save(book_path, book[-3000:])
-
-    if rows:
-        L.append("")
-        L.append(f"📒 오늘 장부 (진입 후 1분봉 순서로 판정 · 수수료 {LG.LG['fee']}% 차감)")
-        for r in rows:
-            s3 = LG.LG["stops"][2] if len(LG.LG["stops"]) > 2 else LG.LG["stops"][-1]
-            L.append(f"· [{r['src']}] {r['name']} {r['entry_time']} {r['entry']:,.0f} → 최저 {r['mae']:+.1f}%({r['low_t']})"
-                     f" · 익절 {r['tp_t'] or '미도달'} · 손절{s3:g}% 기준 {r.get(f'sl{s3:g}')} {r.get(f'ret{s3:g}', 0):+.2f}%")
-    month = today[:6]
-    mrows = [r for r in book if str(r.get("day", "")).startswith(month)]
-    for src in ("프로그램", "리딩방"):
-        sub = [r for r in mrows if r.get("src") == src]
-        if sub:
-            L.append("")
-            L += LG.summary(sub, title=f"📊 {month[4:]}월 누적 [{src}]")
+        L.append("신호 없음")
     telegram.send(tok, chat, "\n".join(L))
-    if mrows:
-        try:
-            telegram.send_file(tok, chat, f"장부_{month}.csv", LG.to_csv(mrows),
-                               f"{month[4:]}월 신호 장부 {len(mrows)}건 (엑셀로 열기)")
-        except Exception as e:
-            log("장부 파일 전송 실패", e)
     hist_path = data_dir / "live_log.json"
     log_all = _load(hist_path, [])
-    log_all += [{"day": today, "code": c, **{k: (str(v) if not isinstance(v, (int, float)) else v)
+    log_all += [{"day": now().strftime("%Y%m%d"), "code": c, **{k: (str(v) if not isinstance(v, (int, float)) else v)
                  for k, v in d.items()}} for c, s in st.items() for d in s["done"]]
     _save(hist_path, log_all[-500:])
 
@@ -347,7 +254,8 @@ def main():
         if picks and now() < wait_until and (wait_until - now()).total_seconds() < 55 * 60:
             log("08:31까지 대기")
             time.sleep((wait_until - now()).total_seconds())
-        lines = [f"⏰ [08:30] 단타 후보 예상체결가 ({now():%m/%d %H:%M})", ""]
+        lines = [f"⏰ [08:30] 단타 후보 예상체결가 ({now():%m/%d %H:%M})",
+                 "※ KRX 동시호가 예상가 (넥스트레이드 프리마켓 체결가와 다를 수 있음)", ""]
         for p in picks:
             e = None
             if 830 <= now().hour * 100 + now().minute < 900:
@@ -415,7 +323,15 @@ def main():
                 except Exception as e:
                     lines.append(f"· {p['name']}: 조회 실패 {e}")
                     continue
-                px = f"{pg['price']:,.0f}원 ({pg['chg']:+.2f}%)" if pg.get("price") else ""
+                try:
+                    q = client.price(p["code"])  # 통합 현재가 (앱과 같은 기준)
+                except Exception:
+                    q = {}
+                if q.get("stck_prpr"):
+                    px = (f"{float(q['stck_prpr']):,.0f}원 ({float(q.get('prdy_ctrt', 0)):+.2f}%)"
+                          f" [{'통합' if q.get('_mkt') == 'UN' else 'KRX'} {now():%H:%M}]")
+                else:
+                    px = f"{pg['price']:,.0f}원 ({pg['chg']:+.2f}%)" if pg.get("price") else ""
                 lines.append(f"· {p['name']} {px}")
                 lines.append(f"   외국인 {iv.get('frgn', 0):+,.0f}주 · 기관 {iv.get('orgn', 0):+,.0f}주 · "
                              f"프로그램 {pg.get('amt', 0) / 100:+,.1f}억")
