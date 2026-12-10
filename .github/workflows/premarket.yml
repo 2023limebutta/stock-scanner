@@ -11,10 +11,11 @@ on:
     - cron: "40 22 * * 0-4"   # 월~금 07:40 KST → 08:30 메시지
     - cron: "45 23 * * 0-4"   # 월~금 08:45 KST → 장중 1분봉 감시(live) 백업
     - cron: "45 6 * * 1-5"    # 월~금 15:45 KST → 장마감 시황(close) 백업
+    - cron: "5 22 * * 1-5"    # 화~토 07:05 KST → 🇺🇸 미장 리포트(us) 백업
   workflow_dispatch:
     inputs:
       slot:
-        description: "0730 / 0830 / live(장중 1분봉 감시) / close(장마감 시황) / flow (비우면 시각으로 자동)"
+        description: "0730 / 0830 / live(장중 1분봉 감시) / close(장마감 시황) / us(미장 리포트) / flow (비우면 시각으로 자동)"
         default: ""
       force_run:
         description: "1 = 휴장일·중복이어도 보내기(테스트)"
@@ -48,6 +49,6 @@ jobs:
           DART_KEY: ${{ secrets.DART_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SLOT: ${{ github.event.client_payload.slot || github.event.inputs.slot || (github.event.schedule == '30 21 * * 0-4' && '0730') || (github.event.schedule == '40 22 * * 0-4' && '0830') || (github.event.schedule == '45 23 * * 0-4' && 'live') || (github.event.schedule == '45 6 * * 1-5' && 'close') || '' }}
+          SLOT: ${{ github.event.client_payload.slot || github.event.inputs.slot || (github.event.schedule == '30 21 * * 0-4' && '0730') || (github.event.schedule == '40 22 * * 0-4' && '0830') || (github.event.schedule == '45 23 * * 0-4' && 'live') || (github.event.schedule == '45 6 * * 1-5' && 'close') || (github.event.schedule == '5 22 * * 1-5' && 'us') || '' }}
           FORCE_RUN: ${{ github.event.inputs.force_run }}
         run: python daily_report.py
