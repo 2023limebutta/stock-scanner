@@ -309,3 +309,58 @@ def ledger_summary(book: list, month: str, cfg: dict | None = None) -> list[str]
         L.append("  이번 달 끝난 기록 없음")
     L.append(f"  진행 중 {len(opn)}건")
     return L
+
+
+# ---------------------------------------------------------------- ⏰ 장중 1시간 요약
+def ny_now():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/New_York"))
+
+
+def us_open(t=None) -> bool:
+    """뉴욕 평일 09:30~16:00 (미국 공휴일은 시세가 안 움직이는 것으로 따로 판단)."""
+    t = t or ny_now()
+    return t.weekday() < 5 and (9, 30) <= (t.hour, t.minute) <= (16, 5)
+
+
+def live_summary(client, book: list, demo: bool = False, kst=None) -> str:
+    from us_market import demo_quote, us_quote
+    q = (lambda s, e: demo_quote(client, s, e)) if demo else (lambda s, e: us_quote(client, s, e))
+    sec = sectors()
+    quotes = {}
+    for _, r in sec.iterrows():
+        quotes[r["etf"]] = q(r["etf"], r["exch"])
+    opn = [r for r in book if r.get("status") == "open"]
+    for r in opn:
+        if r["sym"] not in quotes:
+            quotes[r["sym"]] = q(r["sym"], "NAS")
+    t = ny_now()
+    L = [f"⏰ 미국장 중간 점검 (뉴욕 {t:%H:%M} · 한국 {(kst or t):%H:%M})", ""]
+    idx = [(r["sector"], quotes.get(r["etf"])) for _, r in sec.iterrows() if not r["holdings"]]
+    L.append("📊 " + " · ".join(f"{n} {x['rate']:+.2f}%" for n, x in idx if x))
+    rows = [(r["sector"], r["etf"], quotes.get(r["etf"])) for _, r in sec.iterrows() if r["holdings"]]
+    rows = sorted([x for x in rows if x[2]], key=lambda x: -x[2]["rate"])
+    if rows:
+        L += ["", "🔼 " + " · ".join(f"{s}({e}) {x['rate']:+.1f}%" for s, e, x in rows[:4]),
+              "🔽 " + " · ".join(f"{s}({e}) {x['rate']:+.1f}%" for s, e, x in rows[-4:][::-1])]
+    if opn:
+        L += ["", f"⭐ 진행 중 {len(opn)}건 (진입 = 신호일 종가)"]
+        lines = []
+        for r in opn:
+            x = quotes.get(r["sym"])
+            if not x:
+                continue
+            p = x["last"]
+            pnl = (p / r["entry"] - 1) * 100
+            flag = "🛑 손절가 아래" if p <= r["stop"] else "✅ 목표 도달" if p >= r["target"] else ""
+            dist = "" if flag else (f" · 손절까지 {(r['stop'] / p - 1) * 100:+.1f}% · "
+                                    f"목표까지 {(r['target'] / p - 1) * 100:+.1f}%")
+            lines.append((flag != "", pnl, f"{flag + ' ' if flag else '· '}{r['sym']} ${p:,.2f} "
+                          f"오늘 {x['rate']:+.1f}% · 진입 ${r['entry']:,.2f} 대비 {pnl:+.1f}%{dist}"))
+        lines.sort(key=lambda z: (not z[0], -z[1]))
+        L += [z[2] for z in lines[:15]]
+    else:
+        L += ["", "⭐ 진행 중인 종목 없음"]
+    L += ["", "※ 한투 해외 시세가 지연 시세면 15분가량 늦을 수 있음"]
+    return "\n".join(L)

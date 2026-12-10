@@ -313,10 +313,20 @@ def main():
     sent_path = data_dir / "sent.json"
     sent = _load(sent_path, {})
     day = sent.setdefault(today, {"slots": []})
-    slot_key = slot if slot != "flow" else f"flow{now():%H}"
+    slot_key = f"flow{now():%H}" if slot == "flow" else f"usl{now():%H}" if slot == "us_live" else slot
     log("slot", slot, "| 오늘 보낸 것", day["slots"])
     if slot_key in day["slots"] and not force_run:
         log("이미 보냄 — 중복 실행 건너뜀")
+        return
+    if slot == "us_live":  # 미국장 중 1시간 요약 — 뉴욕 장중이 아니면 조용히 끝
+        import us_report as U
+        if not U.us_open() and not force_run:
+            log("미국장 시간이 아님 — 건너뜀")
+            return
+        book = _load(data_dir / "us_ledger.json", [])
+        telegram.send(tg_token, tg_chat, U.live_summary(client, book, kst=now()))
+        day["slots"].append(slot_key)
+        _save(sent_path, sent)
         return
     if slot == "us":  # 미장은 국내 휴장일과 무관
         us_report_run(client, telegram, tg_token, tg_chat, data_dir)
