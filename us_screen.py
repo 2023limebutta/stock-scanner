@@ -150,6 +150,24 @@ def bars(client, sym, exch, n=260, demo=False) -> pd.DataFrame:
     return demo_bars(s, "0", n) if demo else us_bars(client, s, exch, "0", n)
 
 
+def complete_only(d: pd.DataFrame) -> pd.DataFrame:
+    """아직 안 끝난 오늘(뉴욕 날짜) 봉은 뺌. 장 시작 전·장중에 한투가 거래량 거의 0인 오늘 봉을 주면
+    '최근 3일 대금 감소'로 전부 탈락함 (2026-12-11 23시 실행에서 1,079/1,113 탈락 원인)."""
+    if d is None or not len(d):
+        return d
+    from zoneinfo import ZoneInfo
+    ny = datetime.now(ZoneInfo("America/New_York"))
+    last = d.index[-1]
+    if last.date() >= ny.date() and (ny.hour, ny.minute) < (16, 10):
+        d = d.iloc[:-1]
+    return d[d["volume"] > 0]
+
+
+def kst_now():
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("Asia/Seoul"))
+
+
 def value_of(d: pd.DataFrame) -> pd.Series:
     """거래대금($) = 종가 × 거래량. (한투 tamt 는 단위가 확실치 않아 쓰지 않음)"""
     return d["close"] * d["volume"]
@@ -269,7 +287,7 @@ def screen_one(d: pd.DataFrame, how: str) -> dict | None:
 
 # ---------------------------------------------------------------- 출력
 def text(rows, n_univ, n_data, how, session) -> str:
-    L = [f"🇺🇸 [미장 스캔] {session:%m/%d} 마감 기준 · 한국 {datetime.now():%m/%d %H:%M}",
+    L = [f"🇺🇸 [미장 스캔] {session:%m/%d} 마감 기준 · 한국 {kst_now():%m/%d %H:%M}",
          f"대상 {n_univ:,}종목 → 시세 {n_data:,} → 통과 {len(rows)} (5일 평균 거래대금 순)",
          f"매물대 기준: {'SJ2 선' if how == 'sj2' else '종가 고저점(앞뒤 5일)'} · 현재가 ±{C['band']}% 안 {C['min_pts']}개↑ & 최다 구간의 50%↑", ""]
     if not rows:
@@ -329,10 +347,11 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
     def one(r):
         try:
             d0 = bars(client, r.symbol, r.exch, 100, demo)       # 먼저 100일로 주가·대금 1차 거름
+            d0 = complete_only(d0)
             if d0 is None or len(d0) < 25 or d0["close"].iloc[-1] < C["min_price"] \
                     or value_of(d0).tail(20).mean() < C["min_value"]:
                 return r, None
-            return r, bars(client, r.symbol, r.exch, 260, demo)
+            return r, complete_only(bars(client, r.symbol, r.exch, 260, demo))
         except Exception:
             return r, None
 
