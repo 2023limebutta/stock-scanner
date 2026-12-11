@@ -80,8 +80,8 @@ def demo_bars(symb: str, gubn: str = "0", n: int = 300) -> pd.DataFrame:
     v = rng.uniform(1e6, 2e7, m)
     d = pd.DataFrame({"open": o, "high": np.maximum(h, o), "low": np.minimum(lo, o), "close": c,
                       "volume": v, "value": v * c}, index=idx)
-    if gubn == "1":
-        g = d.resample("W-FRI")
+    if gubn in ("1", "2"):
+        g = d.resample("W-FRI" if gubn == "1" else "MS")
         d = pd.DataFrame({"open": g["open"].first(), "high": g["high"].max(), "low": g["low"].min(),
                           "close": g["close"].last(), "volume": g["volume"].sum(), "value": g["value"].sum()}).dropna()
     return d.tail(n)

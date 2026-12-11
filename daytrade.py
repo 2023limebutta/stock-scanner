@@ -26,8 +26,11 @@ import sj2
 from force import fit
 
 DT = {
-    "min_value_eok": 300,   # 전일 거래대금 하한(억) — 이 이상이면서 상승한 종목 = 대금 유입
-    "burst_x": 3.0,         # 또는 20일 평균의 몇 배 이상(거래대금 100억 이상)
+    "min_value_eok": 100,   # 전일 거래대금 하한(억)
+    "min_vx": 2.0,          # 전일 거래대금이 자기 20일 평균의 몇 배 이상 (평소 대비 '몰린' 돈 — 대형주 상시 대금 제외)
+    "min_chg": 3.0,         # 전일 등락률 하한 %
+    "min_members": 2,       # 테마로 인정할 최소 유입 종목 수 (한 종목만 오른 건 개별 등락)
+    "max_mcap_eok": 0,      # 시총 상한(억). 0 = 제한 없음
     "top_themes": 3,
     "per_theme": 2,         # 테마당 대장·2등
     "target": 2.0,          # 목표 %
@@ -39,6 +42,8 @@ DT = {
     "lead_r5": 5.0,         # 가점: 5일 수익률 하한 %
     "lead_hi": 15.0,        # 가점: 60일 고점 대비 몇 % 안
     "max_signals": 3,       # 종목당 하루 최대 매수 신호
+    "relive_min": 10,       # 장중 몇 분마다 실시간 주도주를 다시 뽑을지
+    "watch_max": 10,        # 장중 동시에 감시할 최대 종목 수
     "live_end": "1450",     # 장중 감시 끝 (GitHub 작업은 최대 6시간 → 08:57 시작이면 14:50이 한계)
 }
 
@@ -62,6 +67,27 @@ def weekly_hist(client, code: str, weeks: int = 200) -> pd.DataFrame:
     return w[~w.index.duplicated(keep="last")].sort_index()
 
 
+def daily_long(client, code: str, df: pd.DataFrame, bars: int = 360) -> pd.DataFrame:
+    """SJ2 일봉 S/R 용 긴 일봉 (Pine: 분석 250봉 + SJ 짝 찾기 100봉). 100봉씩 거슬러 받아 df 와 합침."""
+    if not hasattr(client, "daily_chart") or len(df) >= bars:
+        return df
+    parts, end = [df], df.index[0] - pd.Timedelta(days=1)
+    for _ in range(4):
+        start = end - pd.Timedelta(days=150)
+        try:
+            d = client.daily_chart(code, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))
+        except Exception:
+            break
+        if d is None or not len(d):
+            break
+        parts.append(d)
+        end = d.index[0] - pd.Timedelta(days=1)
+        if sum(len(x) for x in parts) >= bars:
+            break
+    out = pd.concat(parts)
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
 def trend_daily(df: pd.DataFrame) -> tuple[str, bool]:
     c = df["close"]
     ma5, ma20 = c.rolling(5).mean(), c.rolling(20).mean()
@@ -77,36 +103,52 @@ def trend_daily(df: pd.DataFrame) -> tuple[str, bool]:
 
 def inflow_themes(hist: dict, stocks: pd.DataFrame, themes: pd.DataFrame, us_hot: set | None = None,
                   rules: dict | None = None) -> list[dict]:
+    """주도 테마 = 평소보다 돈이 '몰린' 종목이 여러 개 + 며칠째 강한 테마.
+    (예전: 거래대금 300억↑ 상승 → 대형주가 매일 뽑혀 주도 테마를 못 잡음 — 2026-12-11 수정)"""
     R = {**DT, **(rules or {})}
     th = themes.drop_duplicates("code").set_index("code")["theme"]
-    rows = []
+    mcap = stocks["시가총액"] if "시가총액" in stocks.columns else pd.Series(dtype=float)
+    rows, mom = [], {}
     for code, df in hist.items():
         if len(df) < 22 or code not in th.index:
             continue
+        t = th[code]
+        c = df["close"]
+        r5 = (c.iloc[-1] / c.iloc[-6] - 1) * 100
+        mom.setdefault(t, []).append(r5)
+        if R["max_mcap_eok"] and mcap.get(code, 0) > R["max_mcap_eok"]:
+            continue
         v = df["value"].iloc[-1] / 1e8
-        chg = df["close"].iloc[-1] / df["close"].iloc[-2] - 1
-        vx = df["value"].iloc[-1] / max(df["value"].iloc[-21:-1].mean(), 1)
-        if chg > 0 and (v >= R["min_value_eok"] or (vx >= R["burst_x"] and v >= 100)):
-            rows.append({"code": code, "theme": th[code], "value": v, "chg": chg * 100, "vx": vx})
+        chg = (c.iloc[-1] / c.iloc[-2] - 1) * 100
+        avg = df["value"].iloc[-21:-1].mean() / 1e8
+        vx = v / max(avg, 1e-9)
+        if chg >= R["min_chg"] and v >= R["min_value_eok"] and vx >= R["min_vx"]:
+            rows.append({"code": code, "theme": t, "value": v, "excess": v - avg, "chg": chg, "vx": vx, "r5": r5})
     if not rows:
         return []
     d = pd.DataFrame(rows)
     out = []
     for t, g in d.groupby("theme"):
+        if len(g) < R["min_members"]:
+            continue
         g = g.sort_values("value", ascending=False)
         us = bool(us_hot and t in us_hot)
-        sc = math.log1p(g["value"].sum()) * 2 + len(g) * 1.5 + g["chg"].median() * 0.2 + (3 if us else 0)
+        m5 = pd.Series(mom.get(t, [0]))
+        hot5 = int((m5 >= 10).sum())            # 테마 안에서 5일 +10% 넘은 종목 수 = 며칠째 강한지
+        sc = (len(g) * 2 + math.log1p(max(g["excess"].sum(), 0)) + g["chg"].median() * 0.3
+              + hot5 * 1.0 + m5.median() * 0.2 + (3 if us else 0))
         out.append({"theme": t, "score": sc, "n": len(g), "value": g["value"].sum(), "chg": g["chg"].median(),
-                    "us": us, "members": g.to_dict("records")})
+                    "hot5": hot5, "us": us, "members": g.to_dict("records")})
     out.sort(key=lambda x: -x["score"])
     return out[: R["top_themes"]]
 
 
-def chart_check(df: pd.DataFrame, wk: pd.DataFrame | None, rules: dict | None = None) -> dict:
+def chart_check(df: pd.DataFrame, wk: pd.DataFrame | None, rules: dict | None = None,
+                df_long: pd.DataFrame | None = None) -> dict:
     """일봉 추세 + SJ2 지지/저항 + 윗꼬리·상한가 경고 → 점수와 메모."""
     R = {**DT, **(rules or {})}
     tr_txt, tr_ok = trend_daily(df)
-    lv = sj2.levels_for(df, wk)
+    lv = sj2.levels_for(df_long if df_long is not None else df, wk)
     c = lv["close"]
     notes, pts = [tr_txt], (2 if tr_ok else 0)
     sup, res = lv["sup"], lv["res"]
@@ -154,7 +196,7 @@ def build_picks(client, hist, stocks, themes, us_hot=None, rules=None, weekly=Tr
             if cap and df["close"].iloc[-1] > cap:
                 continue
             wk = weekly_hist(client, m["code"]) if weekly else None
-            cc = chart_check(df, wk, R)
+            cc = chart_check(df, wk, R, daily_long(client, m["code"], df) if weekly else None)
             role = "대장" if k == 0 else "2등"
             c = cc["close"]
             picks.append({
@@ -195,7 +237,7 @@ def telegram_text(res: dict, now_str: str, us_line: str = "", cfg: dict | None =
     if not res["picks"]:
         return "\n".join(L + ["전일 대금 유입 테마 없음 — 오늘은 쉬는 것도 기준"])
     for t in res["themes"]:
-        L.append(f"🔥 {t['theme']} · 유입 {t['n']}종목 · {t['value']:,.0f}억 · 중앙 {t['chg']:+.1f}%"
+        L.append(f"🔥 {t['theme']} · 대금 몰린 {t['n']}종목 · {t['value']:,.0f}억 · 중앙 {t['chg']:+.1f}% · 5일 +10%↑ {t.get('hot5', 0)}종목"
                  + (" · 🇺🇸 미국장 동반 상승" if t["us"] else ""))
         for p in [x for x in res["picks"] if x["theme"] == t["theme"]]:
             star = "⭐ " if p["trend"] and p["pts"] >= 2 else ""
@@ -251,7 +293,9 @@ def minute_state(m: pd.DataFrame, levels: list[float] | None = None, rules=None)
     near = R["near_pct"] / 100
     touched = [(nm, x) for nm, x in sups if l[i] <= x * (1 + near) and c[i] >= x * (1 - near / 2)]
     sig = None
-    if above >= 0.7 and ma20[i] > ma20[i - 5] and touched and c[i] >= o[i] and c[i] > l[i]:
+    vwap_up = vwap[i] > vwap[max(0, i - 15)]          # VWAP 자체가 오르는 중 (하락하는 날 눌림 매수 방지)
+    day_up = c[i] >= o[0]                             # 시가 위 (시가 아래로 무너진 날 제외)
+    if above >= 0.7 and vwap_up and day_up and ma20[i] > ma20[i - 5] and touched and c[i] >= o[i] and c[i] > l[i]:
         nm, x = max(touched, key=lambda t: t[1])
         sig = ("눌림 매수", nm, x)
     elif box and trend and c[i] > bh and v[i] >= vavg * R["vol_x"]:
@@ -289,7 +333,10 @@ def backtest_minutes(m: pd.DataFrame, levels=None, rules=None) -> list[dict]:
             if "result" in pos:
                 pos["ret"] = (pos["exit"] / pos["entry"] - 1) * 100
                 out.append(pos)
+                stopped = pos["result"] == "손절"
                 pos, last_exit = None, i
+                if stopped:
+                    break
             continue
         if t < R["start"] or t > R["end"] or i - last_exit < 10 or len(out) >= R["max_signals"]:
             continue

@@ -19,7 +19,7 @@ from daytrade import trend_daily
 from us_data import etf_master, get_bars
 
 APP_DIR = Path(__file__).parent
-US_SJ = {"sj_pct": 0.05, "touch_pct": 0.5, "min_box": 10.0}   # SJ2 해외 모드(틱 오차·터치 0.5%·BOX 10%)
+US_SJ = {"sj_abs": 0.03, "touch_pct": 0.5, "min_box": 10.0}   # SJ2 해외 모드: SJ 3틱($0.03)·터치 0.5%·BOX 10% (Pine 기본값)
 
 
 def sectors() -> pd.DataFrame:
@@ -34,7 +34,7 @@ def ret(df: pd.DataFrame, n: int) -> float:
     return (df["close"].iloc[-1] / df["close"].iloc[-1 - n] - 1) * 100
 
 
-def analyze(daily: pd.DataFrame, weekly: pd.DataFrame | None) -> dict:
+def analyze(daily: pd.DataFrame, weekly: pd.DataFrame | None, monthly: pd.DataFrame | None = None) -> dict:
     tr_txt, tr_ok = trend_daily(daily)
     c = float(daily["close"].iloc[-1])
     out = {"close": c, "d1": ret(daily, 1), "w1": ret(daily, 5), "m1": ret(daily, 21),
@@ -45,11 +45,18 @@ def analyze(daily: pd.DataFrame, weekly: pd.DataFrame | None) -> dict:
         out["sup"] = lv["sup"][0] if lv["sup"] else None
         out["res"] = lv["res"][0] if lv["res"] else None
         out["lines"] = [(v, n) for v, n in lv["lines"] if 0.8 * c < v < 1.25 * c]
+        out["b1"] = lv["base"]["b1"][0] if lv["base"]["b1"] else None
+        out["b2"] = lv["base"]["b2"][0] if lv["base"]["b2"] else None
     except Exception:
         pass
     try:
-        if weekly is not None and len(weekly) >= 60:
+        if monthly is not None and len(monthly) >= 24:
+            fa = fib.analyze(daily, anchor=fib.anchor_from(monthly, weekly, daily))
+        elif weekly is not None and len(weekly) >= 60:
             fa = fib.analyze(weekly)
+        else:
+            fa = None
+        if fa:
             if fa["pos"]:
                 out["fib"] = fa
                 out["fib_txt"] = fa["pos"]["txt"]
@@ -69,10 +76,11 @@ def analyze(daily: pd.DataFrame, weekly: pd.DataFrame | None) -> dict:
     return out
 
 
-def fetch(client, sym, exch, demo, n_daily=300, n_weekly=520):
+def fetch(client, sym, exch, demo, n_daily=400, n_weekly=520, n_monthly=200):
     d = get_bars(client, sym, exch, "0", n_daily, demo)
     w = get_bars(client, sym, exch, "1", n_weekly, demo)
-    return sym, d, w
+    m = get_bars(client, sym, exch, "2", n_monthly, demo)
+    return sym, d, (w, m)
 
 
 def build(client, demo=False, workers=4) -> dict:
@@ -96,10 +104,11 @@ def build(client, demo=False, workers=4) -> dict:
                      "holdings": [h for h in r["holdings"] if h in data], "index": not r["holdings"]})
     sb = pd.DataFrame(rows)
     stocks = {}
-    for sym, (d, w) in data.items():
+    for sym, (d, wm) in data.items():
         if sym in set(sec["etf"]) and sym not in {h for hs in sec["holdings"] for h in hs}:
             continue
-        stocks[sym] = analyze(d, w)
+        stocks[sym] = analyze(d, wm[0], wm[1])
+    data = {k: (d, wm[0]) for k, (d, wm) in data.items()}
     session = max(d.index[-1] for d, _ in data.values()) if data else None
     return {"sectors": sb, "stocks": stocks, "data": data, "session": session}
 
@@ -324,7 +333,36 @@ def us_open(t=None) -> bool:
     return t.weekday() < 5 and (9, 30) <= (t.hour, t.minute) <= (16, 5)
 
 
-def live_summary(client, book: list, demo: bool = False, kst=None) -> str:
+def scan_lines(scan: dict | None, quotes: dict) -> list[str]:
+    """22:00 미장 스캔 종목: 지금 가격이 매물대 구간 안/위/아래, 가장 가까운 피보 레벨·SJ2 까지 거리."""
+    if not scan or not scan.get("picks"):
+        return []
+    L = ["", f"🔎 미장 스캔 종목 ({scan['day'][5:]} 기준 {len(scan['picks'])}개 · 매물대·피보 위치)"]
+    rows = []
+    for pk in scan["picks"]:
+        x = quotes.get(pk["symbol"])
+        if not x:
+            continue
+        p = x["last"]
+        lo, hi = pk.get("zone_lo"), pk.get("zone_hi")
+        if lo and hi:
+            where = "매물대 안 ✔" if lo <= p <= hi else (f"매물대 위 {(p / hi - 1) * 100:+.1f}%" if p > hi
+                                                         else f"⚠ 매물대 아래 {(p / lo - 1) * 100:+.1f}%")
+        else:
+            where = ""
+        fib = {float(k): v for k, v in (pk.get("fib") or {}).items()}
+        near = min(fib.items(), key=lambda kv: abs(kv[1] - p)) if fib else None
+        fib_s = f"피보 {near[0]:g}(${near[1]:,.2f})까지 {(near[1] / p - 1) * 100:+.1f}%" if near else ""
+        sr = " / ".join(s_ for s_ in (pk.get("sup") and f"지지 {(pk['sup'] / p - 1) * 100:+.1f}%",
+                                      pk.get("res") and f"저항 {(pk['res'] / p - 1) * 100:+.1f}%") if s_)
+        bad = where.startswith("⚠")
+        rows.append((bad, -x["rate"], f"{'· ' if not bad else ''}{pk['symbol']} ${p:,.2f} 오늘 {x['rate']:+.1f}% · "
+                     + " · ".join(t for t in (where, fib_s, sr) if t)))
+    rows.sort(key=lambda z: (not z[0], z[1]))
+    return L + [z[2] for z in rows[:15]]
+
+
+def live_summary(client, book: list, demo: bool = False, kst=None, scan: dict | None = None) -> str:
     from us_market import demo_quote, us_quote
     q = (lambda s, e: demo_quote(client, s, e)) if demo else (lambda s, e: us_quote(client, s, e))
     sec = sectors()
@@ -335,6 +373,9 @@ def live_summary(client, book: list, demo: bool = False, kst=None) -> str:
     for r in opn:
         if r["sym"] not in quotes:
             quotes[r["sym"]] = q(r["sym"], "NAS")
+    for pk in (scan or {}).get("picks", [])[:15]:
+        if pk["symbol"] not in quotes:
+            quotes[pk["symbol"]] = q(pk["symbol"].replace("/", "."), pk.get("exch", "NAS"))
     t = ny_now()
     L = [f"⏰ 미국장 중간 점검 (뉴욕 {t:%H:%M} · 한국 {(kst or t):%H:%M})", ""]
     idx = [(r["sector"], quotes.get(r["etf"])) for _, r in sec.iterrows() if not r["holdings"]]
@@ -362,5 +403,6 @@ def live_summary(client, book: list, demo: bool = False, kst=None) -> str:
         L += [z[2] for z in lines[:15]]
     else:
         L += ["", "⭐ 진행 중인 종목 없음"]
+    L += scan_lines(scan, quotes)
     L += ["", "※ 한투 해외 시세가 지연 시세면 15분가량 늦을 수 있음"]
     return "\n".join(L)

@@ -33,6 +33,28 @@ def to_anchor(df: pd.DataFrame, tf: str = "M") -> pd.DataFrame:
     return a.dropna(subset=["high"])
 
 
+def anchor_from(monthly: pd.DataFrame, weekly: pd.DataFrame | None = None,
+                daily: pd.DataFrame | None = None) -> pd.DataFrame:
+    """증권사 월봉 OHLC를 그대로 쓰고(주봉을 월로 묶으면 월 경계 주가 섞여 고점이 틀림),
+    고점·저점 날짜만 일봉(있는 구간) → 주봉 → 월초 순으로 찾음 (채널 기울기 계산용)."""
+    a = monthly[["open", "high", "low", "close"]].copy()
+    per = a.index.to_period("M")
+    hi_d, lo_d = [], []
+    for pm, (ts, row) in zip(per, a.iterrows()):
+        hd = ld = None
+        for src in (daily, weekly):
+            if src is None or not len(src):
+                continue
+            m = src[src.index.to_period("M") == pm]
+            if len(m):
+                hd, ld = m["high"].idxmax(), m["low"].idxmin()
+                break
+        hi_d.append(hd if hd is not None else pd.Timestamp(pm.start_time))
+        lo_d.append(ld if ld is not None else pd.Timestamp(pm.start_time))
+    a["hi_date"], a["lo_date"] = hi_d, lo_d
+    return a
+
+
 def _find_sets(H, L, C, nE, pL, drop, p):
     pivR, confC, nhN, holdN = p["piv_r"], p["conf_c"], p["nh_n"], p["hold_n"]
 
@@ -115,10 +137,10 @@ def _find_sets(H, L, C, nE, pL, drop, p):
     return sets
 
 
-def find_sets(df: pd.DataFrame, p: dict | None = None) -> dict:
-    """df: 일봉 또는 주봉(open/high/low/close). 반환: anchor 표, 세트 목록, 쓴 조건."""
+def find_sets(df: pd.DataFrame, p: dict | None = None, anchor: pd.DataFrame | None = None) -> dict:
+    """df: 일봉 또는 주봉(open/high/low/close). anchor 를 주면(증권사 월봉) 그걸 그대로 씀."""
     p = {**F, **(p or {})}
-    a = to_anchor(df, p["anchor"])
+    a = anchor if anchor is not None else to_anchor(df, p["anchor"])
     nH = len(a)
     nE = nH - 1 if p["skip_open"] else nH
     H, L, C = a["high"].to_numpy(float), a["low"].to_numpy(float), a["close"].to_numpy(float)
@@ -185,9 +207,9 @@ def position(close: float, ch: dict) -> dict:
                     f"피보 {sup[0]} 위" if sup else f"피보 {res[0]} 아래" if res else "-")}
 
 
-def analyze(df: pd.DataFrame, p: dict | None = None) -> dict:
+def analyze(df: pd.DataFrame, p: dict | None = None, anchor: pd.DataFrame | None = None) -> dict:
     """가장 최근 완성 세트로 채널을 만들고 현재 위치까지. 프로그램에서 쓰는 진입점."""
-    r = find_sets(df, p)
+    r = find_sets(df, p, anchor)
     done = [s for s in r["sets"] if not s["pending"]]
     pend = [s for s in r["sets"] if s["pending"]]
     ch = channel(done[-1], df.index[-1], p, float(df["close"].iloc[-1])) if done else None

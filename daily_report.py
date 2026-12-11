@@ -112,8 +112,65 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
 
     while hm() < "0900":
         time.sleep(15)
+    # 🔄 실시간 주도주 교체: 10분마다 거래대금·상승률 순위로 지금 주도 테마의 대장을 다시 뽑아 감시 목록에 추가
+    live_every = int(R.get("relive_min", 10)) * 60
+    live_max = int(R.get("watch_max", 10))
+    last_live = 0.0
+    leaders: dict = {}
+    themes_now = None
+    morning = {p["theme"] for p in picks}
+
+    def relive():
+        nonlocal themes_now
+        import live_theme as LT
+        if themes_now is None:
+            from master import load_master
+            from themes_map import build_primary
+            stk, raw = load_master(data_dir)
+            themes_now = (build_primary(raw, stk), stk)
+        rk, _ = LT.fetch_ranks(client)
+        brd = LT.board(rk, themes_now[0], top=5)
+        # 아침 테마가 실시간 상위 5 안에 있으면 그 테마 우선, 그리고 실시간 1·2위 테마
+        pick_th = [b for b in brd if b["theme"] in morning][:2] + [b for b in brd[:2] if b["theme"] not in morning]
+        for b in pick_th[:3]:
+            up = [r for r in b["rows"] if r["chg"] > 0]
+            if not up:
+                continue
+            lead = up[0]                      # 거래대금 1등 (상승 중)
+            old = leaders.get(b["theme"])
+            leaders[b["theme"]] = lead["code"]
+            if lead["code"] in st:
+                continue
+            if len(st) >= live_max:
+                drop = next((c for c, x in st.items() if not x["pos"] and x["p"].get("role", "").startswith("실시간")), None)
+                if not drop:
+                    continue
+                st.pop(drop)
+            lines = []
+            try:
+                d = client.daily_chart(lead["code"], (now() - __import__("datetime").timedelta(days=200)).strftime("%Y%m%d"),
+                                       now().strftime("%Y%m%d"))
+                import sj2 as SJ
+                lines = [(v, n) for v, n in SJ.levels_for(d)["lines"]]
+            except Exception:
+                pass
+            st[lead["code"]] = {"p": {"code": lead["code"], "name": lead["name"], "theme": b["theme"],
+                                      "role": "실시간 대장", "lines": lines}, "pos": None, "n": 0, "last": None, "done": []}
+            if lead["code"] not in codes:
+                codes.append(lead["code"])
+                mc[lead["code"]] = None
+            was = f" (← {themes_now[1].loc[old, 'name'] if old in themes_now[1].index else old})" if old and old != lead["code"] else ""
+            telegram.send(tok, chat, f"🔄 {now():%H:%M} 실시간 주도주 · {b['theme']} 대장 {lead['name']} "
+                                     f"{lead['chg']:+.1f}% · 대금 {lead['value'] / 1e8:,.0f}억{was} → 1분봉 감시 추가")
+
     while hm() < end:
         t0 = time.time()
+        if hm() >= "0905" and time.time() - last_live >= live_every:
+            last_live = time.time()
+            try:
+                relive()
+            except Exception as e:
+                log("실시간 주도주 갱신 실패", e)
         for code in codes:
             try:
                 if mc[code] is None:
@@ -152,6 +209,8 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                     telegram.send(tok, chat, f"{res} {now():%H:%M} [{p['name']}] {px:,.0f}원 ({ret:+.1f}%)")
                     s["done"].append({**pos, "result": res, "ret": ret})
                     s["pos"], s["last"] = None, time.time()
+                    if res.startswith("🛑"):
+                        s["n"] = R["max_signals"]  # 손절 난 종목은 그날 다시 안 삼 (GST 3번 연속 손절 방지)
                 continue
             if hm() < R["start"] or s["n"] >= R["max_signals"] or (s["last"] and time.time() - s["last"] < 600):
                 continue
@@ -318,13 +377,25 @@ def main():
     if slot_key in day["slots"] and not force_run:
         log("이미 보냄 — 중복 실행 건너뜀")
         return
+    if slot == "us_screen":  # 🇺🇸 미장 매물대·눌림 스캔 (밤 10시경)
+        import us_screen as USC
+        cfg_us = _load(APP_DIR / "rules.json", {}).get("us_screen", {})
+        USC.C.update({k: v for k, v in cfg_us.items() if k in USC.C})
+        USC.run(r2000=bool(cfg_us.get("r2000")), sectors=cfg_us.get("sector", ""), how=cfg_us.get("sj", "sj2"),
+                client=client, send=True)
+        day["slots"].append(slot_key)
+        _save(sent_path, sent)
+        return
     if slot == "us_live":  # 미국장 중 1시간 요약 — 뉴욕 장중이 아니면 조용히 끝
         import us_report as U
         if not U.us_open() and not force_run:
             log("미국장 시간이 아님 — 건너뜀")
             return
         book = _load(data_dir / "us_ledger.json", [])
-        telegram.send(tg_token, tg_chat, U.live_summary(client, book, kst=now()))
+        scan = _load(data_dir / "us_screen_picks.json", None)
+        if scan and (now() - pd.Timestamp(scan["day"]).tz_localize(KST)).days > 4:
+            scan = None  # 오래된 스캔은 안 붙임
+        telegram.send(tg_token, tg_chat, U.live_summary(client, book, kst=now(), scan=scan))
         day["slots"].append(slot_key)
         _save(sent_path, sent)
         return

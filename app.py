@@ -1369,9 +1369,14 @@ with t_dt:
                 save_cfg(dt={**cfg.get("dt", {}), name: ss[key]})
             return cb
         c = st.columns(2)
-        c[0].slider("전일 거래대금 하한(억)", 50, 2000, int(DR["min_value_eok"]), 50, key="dt_mv",
+        c[0].slider("전일 거래대금 하한(억)", 20, 2000, int(DR["min_value_eok"]), 10, key="dt_mv",
                     on_change=_sv("min_value_eok", "dt_mv"))
         c[1].slider("주도 테마 수", 1, 6, int(DR["top_themes"]), 1, key="dt_tt", on_change=_sv("top_themes", "dt_tt"))
+        c = st.columns(2)
+        c[0].slider("평소 대비 거래대금 배수", 1.0, 6.0, float(DR["min_vx"]), 0.5, key="dt_vx",
+                    on_change=_sv("min_vx", "dt_vx"), help="전일 거래대금 ÷ 자기 20일 평균. 대형주 상시 대금을 걸러냄")
+        c[1].slider("전일 등락률 하한(%)", 0.0, 15.0, float(DR["min_chg"]), 1.0, key="dt_mc",
+                    on_change=_sv("min_chg", "dt_mc"))
         c = st.columns(2)
         c[0].slider("목표 %", 1.0, 5.0, float(DR["target"]), 0.5, key="dt_tg", on_change=_sv("target", "dt_tg"))
         c[1].slider("최대 손절 %", 0.5, 4.0, float(DR["stop"]), 0.5, key="dt_sp", on_change=_sv("stop", "dt_sp"))
@@ -1437,10 +1442,12 @@ def us_detail(sym):
     fb = " (최근 5일 레벨 돌파↑)" if a.get("fib_break") else ""
     st.markdown(f"- **SJ2**: 지지 {sup_s} / 저항 {res_s}\n- **피보**: {a['fib_txt'] or '세트 없음'}{fb}\n- **박스**: {box_s}")
     st.markdown(UR.plan_line(UR.us_plan(a, cfg.get("sizing_us", {}))).replace("\n     ", "  \n"))
+    st.caption("트레이딩뷰와 비교용 — SJ2 기준선1 " + (f"{a.get('b1'):,.2f}" if a.get("b1") else "없음")
+               + " · 기준선2 " + (f"{a.get('b2'):,.2f}" if a.get("b2") else "없음"))
     if a["fib"] and a["fib"]["last"]:
         s_ = a["fib"]["last"]
-        st.caption(f"피보 세트 {s_['no']}: 첫고점 {s_['first_high'][0]:%Y-%m} {s_['first_high'][1]:,.2f} · "
-                   f"변곡 {s_['inflection'][0]:%Y-%m} {s_['inflection'][1]:,.2f} · 꼭지 {s_['top'][0]:%Y-%m} {s_['top'][1]:,.2f}"
+        st.caption(f"피보 세트 {s_['no']}: 첫고점 {s_['first_high'][0]:%Y-%m-%d} {s_['first_high'][1]:,.2f} · "
+                   f"변곡 {s_['inflection'][0]:%Y-%m-%d} {s_['inflection'][1]:,.2f} · 꼭지 {s_['top'][0]:%Y-%m-%d} {s_['top'][1]:,.2f}"
                    + (" (확인중)" if s_["conf"] else ""))
 
 

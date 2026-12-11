@@ -17,7 +17,8 @@ import numpy as np
 import pandas as pd
 
 P = {
-    "lookback": 100, "min_gap": 1, "sj_pct": 1.0,       # SJ 매칭
+    "lookback": 100, "min_gap": 1, "sj_pct": 1.0,       # SJ 매칭 (국장 ±1%)
+    "sj_abs": 0.0,                                      # 해외: 틱 오차(예: 3틱 × $0.01 = 0.03). 0이 아니면 sj_pct 대신 사용
     "touch_pct": 2.0,                                   # 기준선 터치 오차(국장)
     "half_pct": 50.0, "use_rec": True, "use_vol": True,
     "brk_pen": 0.7, "flip_b": 1.0, "min_each": 1,
@@ -38,16 +39,24 @@ def find_sj(df: pd.DataFrame, p: dict | None = None) -> list[tuple[float, int]]:
     _, H, L, _, _ = _arr(df)
     out = []
     tol = p["sj_pct"] / 100
+    ab = float(p.get("sj_abs") or 0)
     for i in range(len(df)):
         mk = min(p["lookback"], i)
         if mk < p["min_gap"]:
             continue
         lo, hi = i - mk, i - p["min_gap"] + 1
         for px, other in ((H[i], L[lo:hi]), (L[i], H[lo:hi])):
-            hit = np.flatnonzero(np.abs(other - px) <= px * tol)
+            hit = np.flatnonzero(np.abs(other - px) <= (ab if ab else px * tol))
             if len(hit):
                 out.append((float(other[hit[0]]), i))
     return out
+
+
+def _sj_window(full: pd.DataFrame, n_win: int, p: dict):
+    """최근 n_win 봉 안에서 생긴 SJ선 — 단, 짝이 되는 봉은 그 앞 lookback 봉까지 찾음 (Pine 은 전체 이력에서 찾음)."""
+    ext = full.tail(n_win + int(p["lookback"]))
+    start = len(ext) - n_win
+    return [(lv, i - start) for lv, i in find_sj(ext, p) if i >= start]
 
 
 def score(df_arr, Lv: float, i0: int, i1: int, avg_v: float, p: dict, touch_pct: float):
@@ -87,6 +96,7 @@ def score(df_arr, Lv: float, i0: int, i1: int, avg_v: float, p: dict, touch_pct:
 def baselines(wk: pd.DataFrame, ref: float, p: dict | None = None) -> dict:
     """주봉 기준선1·2 + 로그 채널."""
     p = {**P, **(p or {})}
+    wk_full = wk
     wk = wk.tail(p["main_range"])
     n = len(wk)
     out = {"b1": None, "b2": None, "mid": None, "channel": []}
@@ -116,7 +126,7 @@ def baselines(wk: pd.DataFrame, ref: float, p: dict | None = None) -> dict:
     if b1 is None:
         return out
     out["b1"] = (float(b1), b1c)
-    sj = [lv for lv, _ in find_sj(wk, p)]
+    sj = [lv for lv, _ in _sj_window(wk_full, len(wk), p)]
     b2 = b2c = None
     for pss in (0, 1):
         if b2 is not None:
@@ -154,6 +164,7 @@ def sr_levels(df: pd.DataFrame, p: dict | None = None, exclude: list[float] | No
               touch_pct: float | None = None) -> list[tuple[float, float, int, int]]:
     """해당 봉 주기 S/R 상위 N개 [(가격, 점수, 저항 횟수, 지지 횟수)]."""
     p = {**P, **(p or {})}
+    d_full = df
     d = df.tail(p["sr_range"])
     n = len(d)
     if n < 10:
@@ -162,7 +173,7 @@ def sr_levels(df: pd.DataFrame, p: dict | None = None, exclude: list[float] | No
     avg_v = float(a[4].mean())
     tp = p["touch_pct"] if touch_pct is None else touch_pct
     cands = {}
-    for lv, _ in find_sj(d, p):
+    for lv, _ in _sj_window(d_full, len(d), p):
         if lv in cands or lv <= 0:
             continue
         nR, nS, nX, nF, sc = score(a, lv, 0, n - 1, avg_v, p, tp)
