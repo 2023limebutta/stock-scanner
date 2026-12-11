@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       slot:
-        description: "0730 / 0830 / live(장중 1분봉 감시) / close(장마감 시황) / us(미장 리포트) / flow (비우면 시각으로 자동)"
+        description: "0730 / 0830 / live(장중 1분봉 감시) / close(장마감 시황) / us(미장 리포트) / us_live(미장 1시간 요약) / us_screen(미장 스캔) / flow (비우면 시각으로 자동)"
         default: ""
       force_run:
         description: "1 = 휴장일·중복이어도 보내기(테스트)"
