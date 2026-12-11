@@ -151,8 +151,8 @@ def bars(client, sym, exch, n=260, demo=False) -> pd.DataFrame:
 
 
 def value_of(d: pd.DataFrame) -> pd.Series:
-    v = d["value"] if "value" in d else d["close"] * d["volume"]
-    return v.where(v > 0, d["close"] * d["volume"])
+    """거래대금($) = 종가 × 거래량. (한투 tamt 는 단위가 확실치 않아 쓰지 않음)"""
+    return d["close"] * d["volume"]
 
 
 # ---------------------------------------------------------------- 3~8. 조건
@@ -354,6 +354,11 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
     rows.sort(key=lambda x: -x[3]["v5"])
     log(f"통과 {len(rows)} · 탈락 사유 상위 {sorted(reasons.items(), key=lambda x: -x[1])[:6]}")
     txt = text(rows, len(u), n_data, how, session or pd.Timestamp.today())
+    top_r = sorted(reasons.items(), key=lambda x: -x[1])[:7]
+    if top_r:
+        txt += "\n\n🔍 탈락 사유 (종목 수): " + " · ".join(f"{k} {v}" for k, v in top_r)
+    if n_data == 0:
+        txt += "\n⚠ 시세를 한 종목도 못 받음 — 한투 해외주식 시세 권한/키 확인 필요"
     out = data_dir / f"us_screen_{date.today():%Y%m%d}.csv"
     pd.DataFrame([{"symbol": s, "name": n, "sector": sec, "close": r["close"], "chg": r["chg"], "v5_usd": r["v5"],
                    "trend_up": r["tf"]["up"], "retr": r["tf"]["retr"], "zone_lo": r["zone"]["lo"], "zone_hi": r["zone"]["hi"],
