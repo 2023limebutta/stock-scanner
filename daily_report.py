@@ -61,7 +61,11 @@ def _size_line(plan, cfg):
     """📐 sizing.py — 최대 손실(수수료·세금 포함)에 맞춘 수량. 실패해도 신호 알림은 그대로 보냄."""
     try:
         import sizing as SZ
-        return "\n   " + SZ.short_line(SZ.make_plan(plan["entry"], plan["stop"], target=plan["target"], rules=cfg), cfg)
+        pl = SZ.make_plan(plan["entry"], plan["stop"], target=plan["target"], rules=cfg)
+        if "risk" not in pl:
+            return ""
+        return (f"\n💰 {pl['qty']:,}주 · 손절 시 −{pl['max_loss_krw']:,.0f}원"
+                + (f"\n⚠ {', '.join(pl['skip'])}" if pl.get("skip") else ""))
     except Exception as e:
         log("수량 계산 실패", e)
         return ""
@@ -120,7 +124,11 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
     themes_now = None
     morning = {p["theme"] for p in picks}
 
+    hot = {"themes": None, "prev": {}}           # 지금 상위 테마(신규 진입 허용) · 직전 순위
+
     def relive():
+        """10분마다: 평소 대비 대금이 몰리며 오르는 테마 순위 → 1~3위 대장을 감시에 추가.
+        아침 테마 우선 없음(2026-12-15). 직전보다 순위가 확 오른 테마는 🔁 순환 알림."""
         nonlocal themes_now
         import live_theme as LT
         if themes_now is None:
@@ -128,21 +136,35 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
             from themes_map import build_primary
             stk, raw = load_master(data_dir)
             themes_now = (build_primary(raw, stk), stk)
+        stk = themes_now[1]
+        pv = stk["전일거래대금(억)"].to_dict() if "전일거래대금(억)" in stk.columns else None
         rk, _ = LT.fetch_ranks(client)
-        brd = LT.board(rk, themes_now[0], top=5)
-        # 아침 테마가 실시간 상위 5 안에 있으면 그 테마 우선, 그리고 실시간 1·2위 테마
-        pick_th = [b for b in brd if b["theme"] in morning][:2] + [b for b in brd[:2] if b["theme"] not in morning]
-        for b in pick_th[:3]:
-            up = [r for r in b["rows"] if r["chg"] > 0]
-            if not up:
+        brd = LT.board(rk, themes_now[0], top=8, hm=hm(), prev_value=pv, rules={"chase_max": R.get("chase_max", 15.0)})
+        prev = hot["prev"]
+        hot["themes"] = {b["theme"] for b in brd[:5]}
+        # 🔁 순환: 직전 10분엔 5위 밖이었는데 지금 3위 안
+        if prev:
+            for b in brd[:3]:
+                was = prev.get(b["theme"])
+                if was is None or was > 5:
+                    lead = next((r for r in b["rows"] if r["code"] == b["leader"]), b["rows"][0])
+                    telegram.send(tok, chat, "\n".join([
+                        f"🔁 {now():%H:%M} 돈 들어오는 테마",
+                        f"<{b['theme']}> {'새로 등장' if was is None else f'{was}위'} → {b['rank']}위",
+                        f"대장 {lead['name']} {lead['chg']:+.1f}% · {LT.rv_txt(lead.get('rv')) or '대금 ' + format(lead['value'] / 1e8, ',.0f') + '억'}",
+                        f"동반 상승 {b['n_up']}종목 · 테마 대금 {LT.rv_txt(b['rv'])}"]))
+        hot["prev"] = {b["theme"]: b["rank"] for b in brd}
+        for b in brd[:3]:
+            if not b["leader"]:
                 continue
-            lead = up[0]                      # 거래대금 1등 (상승 중)
+            lead = next(r for r in b["rows"] if r["code"] == b["leader"])
             old = leaders.get(b["theme"])
             leaders[b["theme"]] = lead["code"]
             if lead["code"] in st:
                 continue
             if len(st) >= live_max:
-                drop = next((c for c, x in st.items() if not x["pos"] and x["p"].get("role", "").startswith("실시간")), None)
+                drop = next((c for c, x in st.items() if not x["pos"] and x["p"].get("theme") not in hot["themes"]), None) \
+                    or next((c for c, x in st.items() if not x["pos"] and x["p"].get("role", "").startswith("실시간")), None)
                 if not drop:
                     continue
                 st.pop(drop)
@@ -154,14 +176,21 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                 lines = [(v, n) for v, n in SJ.levels_for(d)["lines"]]
             except Exception:
                 pass
+            pc = lead["price"] / (1 + lead["chg"] / 100) if lead.get("price") else None
             st[lead["code"]] = {"p": {"code": lead["code"], "name": lead["name"], "theme": b["theme"],
-                                      "role": "실시간 대장", "lines": lines}, "pos": None, "n": 0, "last": None, "done": []}
+                                      "role": "실시간 대장", "lines": lines, "prev_close": pc},
+                                "pos": None, "n": 0, "last": None, "done": []}
             if lead["code"] not in codes:
                 codes.append(lead["code"])
                 mc[lead["code"]] = None
-            was = f" (← {themes_now[1].loc[old, 'name'] if old in themes_now[1].index else old})" if old and old != lead["code"] else ""
-            telegram.send(tok, chat, f"🔄 {now():%H:%M} 실시간 주도주 · {b['theme']} 대장 {lead['name']} "
-                                     f"{lead['chg']:+.1f}% · 대금 {lead['value'] / 1e8:,.0f}억{was} → 1분봉 감시 추가")
+            oldn = (stk.loc[old, "name"] if old in stk.index else old) if old and old != lead["code"] else ""
+            others = [r for r in b["rows"] if r["code"] != lead["code"]][:2]
+            telegram.send(tok, chat, "\n".join(
+                [f"🔄 {now():%H:%M} <{b['theme']}> {b['rank']}위 · 대장 {'교체' if oldn else '추가'}",
+                 f"{lead['name']} {lead['chg']:+.1f}%" + (f" · {LT.rv_txt(lead.get('rv'))}" if LT.rv_txt(lead.get('rv')) else "")
+                 + (f"  (← {oldn})" if oldn else "")]
+                + ([" · ".join(f"{r['name']} {r['chg']:+.1f}%" for r in others)] if others else [])
+                + ["→ 1분봉 감시 중, 신호 오면 따로 알림"]))
 
     while hm() < end:
         t0 = time.time()
@@ -206,7 +235,7 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                     res, px = "✅ 익절 도달", pos["target"]
                 if res:
                     ret = (px / pos["entry"] - 1) * 100
-                    telegram.send(tok, chat, f"{res} {now():%H:%M} [{p['name']}] {px:,.0f}원 ({ret:+.1f}%)")
+                    telegram.send(tok, chat, f"{res} {now():%H:%M} {p['name']}\n{px:,.0f}원 ({ret:+.1f}%)")
                     s["done"].append({**pos, "result": res, "ret": ret})
                     s["pos"], s["last"] = None, time.time()
                     if res.startswith("🛑"):
@@ -214,18 +243,22 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                 continue
             if hm() < R["start"] or s["n"] >= R["max_signals"] or (s["last"] and time.time() - s["last"] < 600):
                 continue
+            # 테마가 식으면(지금 상위 5 테마 밖) 신규 진입 안 함 · 당일 +15% 넘게 오른 뒤 추격 안 함
+            if hot["themes"] is not None and p.get("theme") not in hot["themes"]:
+                continue
+            pc = p.get("prev_close")
+            if pc and (bar["close"] / pc - 1) * 100 > R.get("chase_max", 15.0):
+                continue
             lv = [x for x, _ in p.get("lines", [])]
             sm = D.minute_state(m, lv, R)
             if sm.get("ok") and sm.get("sig"):
                 plan = D.plan_from_signal(sm, R)
                 s["pos"], s["n"] = plan, s["n"] + 1
-                telegram.send(tok, chat,
-                              f"🟢 매수 신호 {plan['time']} [{p['name']}] {plan['kind']} "
-                              f"({plan['basis']} {plan['level']:,.0f})\n"
-                              f"   {plan['time']} 1분봉 종가 {plan['entry']:,.0f} → 목표 {plan['target']:,.0f}(+{R['target']:.0f}%) / "
-                              f"손절 {plan['stop']:,.0f}({(plan['stop'] / plan['entry'] - 1) * 100:+.1f}%)\n"
-                              f"   {p['theme']} · {p['role']} · VWAP {sm['vwap']:,.0f}"
-                              + _size_line(plan, cfg))
+                telegram.send(tok, chat, "\n".join([
+                    f"🟢 매수 {plan['time']} {p['name']}",
+                    f"진입 {plan['entry']:,.0f} → 목표 {plan['target']:,.0f} (+{R['target']:.0f}%)",
+                    f"손절 {plan['stop']:,.0f} ({(plan['stop'] / plan['entry'] - 1) * 100:+.1f}%)",
+                    f"{p['theme']} · {p['role']} · {plan['kind']}"]) + _size_line(plan, cfg))
         time.sleep(max(5, 60 - (time.time() - t0)))
 
     L = [f"📋 장중 감시 종료 ({now():%H:%M}) — 신호 결과"]
@@ -381,6 +414,7 @@ def main():
         import us_screen as USC
         cfg_us = _load(APP_DIR / "rules.json", {}).get("us_screen", {})
         USC.C.update({k: v for k, v in cfg_us.items() if k in USC.C})
+        USC.PLAN_CFG.update(cfg_us.get("plan", {}))
         USC.run(r2000=bool(cfg_us.get("r2000")), sectors=cfg_us.get("sector", ""), how=cfg_us.get("sj", "sj2"),
                 client=client, send=True)
         day["slots"].append(slot_key)
@@ -504,6 +538,7 @@ def main():
         if now().hour >= 9:
             lines.append(f"\n⚠ 실행이 늦어져 {now():%H:%M}에 보냄 — 예상체결가 미반영")
         lines.append("\n※ 규칙 기반 자동 선별 · 투자 권유 아님")
+        lines.append("\n※ 외인·기관은 장중 추정치")
         telegram.send(tg_token, tg_chat, "\n".join(lines))
 
     elif slot == "live":
@@ -530,7 +565,7 @@ def main():
     else:  # 장중 수급
         saved = _load(picks_path, {"picks": []})
         saved["picks"] = saved.get("dt", {}).get("picks", saved.get("picks", []))
-        lines = [f"📡 장중 수급 ({now():%H:%M}) — 외국인·기관은 거래소 추정 가집계, 프로그램은 체결 기준", ""]
+        lines = [f"📡 장중 수급 {now():%H:%M}", ""]
         # 지금 주도 테마 (거래대금·상승률 상위 → 대표 테마)
         try:
             import live_theme as LT
@@ -538,18 +573,19 @@ def main():
             st_, raw_ = load_master(data_dir)
             th_ = build_primary(raw_, st_)
             rk, _ = LT.fetch_ranks(client)
-            brd = LT.board(rk, th_, top=5)
+            pv_ = st_["전일거래대금(억)"].to_dict() if "전일거래대금(억)" in st_.columns else None
+            brd = LT.board(rk, th_, top=5, prev_value=pv_)
             if brd:
-                lines.append("⚡ 지금 주도 테마 (거래대금·상승률 상위 기준)")
+                lines.append("⚡ 지금 돈 몰리는 테마")
                 for i, b in enumerate(brd, 1):
-                    lead = b["rows"][0]
-                    lines.append(f"{i}. {b['theme']} · 상위권 {b['n_up']}종목 · 중앙 {b['avg']:+.1f}% · "
-                                 f"대장 {lead['name']} {lead['chg']:+.1f}%")
+                    lead = next((r for r in b["rows"] if r["code"] == b["leader"]), b["rows"][0])
+                    lines.append(f"{i}. {b['theme']} · {b['n_up']}종목↑ · {LT.rv_txt(b['rv'])}")
+                    lines.append(f"   대장 {lead['name']} {lead['chg']:+.1f}%")
                 lines.append("")
         except Exception as e:
             log("주도 테마 실패", e)
         if saved["picks"]:
-            lines.append("[오늘 단타 후보]")
+            lines.append("[아침 후보 수급]")
             for p in saved["picks"]:
                 try:
                     pg = program_flow(client, p["code"])
@@ -567,7 +603,7 @@ def main():
                 else:
                     px = f"{pg['price']:,.0f}원 ({pg['chg']:+.2f}%)" if pg.get("price") else ""
                 lines.append(f"· {p['name']} {px}")
-                lines.append(f"   외국인 {iv.get('frgn', 0):+,.0f}주 · 기관 {iv.get('orgn', 0):+,.0f}주 · "
+                lines.append(f"   외인 {iv.get('frgn', 0):+,.0f}주 · 기관 {iv.get('orgn', 0):+,.0f}주 · "
                              f"프로그램 {pg.get('amt', 0) / 100:+,.1f}억")
         for who, lab in (("1", "외국인"), ("2", "기관")):
             try:
@@ -575,7 +611,7 @@ def main():
                 col = "frgn" if who == "1" else "orgn"
                 lines.append(f"\n[{lab} 순매수 상위]")
                 lines += [f"{i}. {r['name']} {r[col] / 100:+,.0f}억 ({r['chg']:+.1f}%)"
-                          for i, (_, r) in enumerate(df.iterrows(), 1)]
+                          for i, (_, r) in enumerate(df.head(5).iterrows(), 1)]
             except Exception as e:
                 lines.append(f"\n[{lab}] 조회 실패: {e}")
         telegram.send(tg_token, tg_chat, "\n".join(lines))

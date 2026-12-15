@@ -42,7 +42,8 @@ DT = {
     "lead_r5": 5.0,         # 가점: 5일 수익률 하한 %
     "lead_hi": 15.0,        # 가점: 60일 고점 대비 몇 % 안
     "max_signals": 3,       # 종목당 하루 최대 매수 신호
-    "relive_min": 10,       # 장중 몇 분마다 실시간 주도주를 다시 뽑을지
+    "relive_min": 10,
+    "chase_max": 15.0,      # 당일 +15% 넘게 오른 종목은 추격 매수 안 함       # 장중 몇 분마다 실시간 주도주를 다시 뽑을지
     "watch_max": 10,        # 장중 동시에 감시할 최대 종목 수
     "live_end": "1450",     # 장중 감시 끝 (GitHub 작업은 최대 6시간 → 08:57 시작이면 14:50이 한계)
 }
@@ -229,35 +230,31 @@ def gap_plan(p: dict, exp_price: float | None, rules=None) -> str:
 
 
 def telegram_text(res: dict, now_str: str, us_line: str = "", cfg: dict | None = None) -> str:
+    """07:30 단타 후보 — 읽기 쉽게: 종목당 3줄. (2026-12-15 정리)
+    ※ 어제 돈 몰린 테마 = '오늘 후보'일 뿐. 실제 매수 신호는 장중 실시간 테마 기준으로 따로 옴."""
     import sizing as SZ
-    L = [f"🎯 [단타 후보] {now_str}", "전일 대금 유입 주도 테마 → 대장·2등 (당일 매수·당일 매도)",
-         "※ 가격은 모두 '전일 정규장 종가' 기준 — 지금 앱의 현재가(넥스트레이드 08:00~ 포함)와 다름", ""]
+    L = [f"🎯 단타 후보 {now_str}", "어제 돈 몰린 테마 · 가격은 전일 종가", ""]
     if us_line:
         L += [us_line, ""]
     if not res["picks"]:
-        return "\n".join(L + ["전일 대금 유입 테마 없음 — 오늘은 쉬는 것도 기준"])
+        return "\n".join(L + ["어제 대금 몰린 테마 없음", "→ 장중 🔁·🔄 알림만 보세요"])
     for t in res["themes"]:
-        L.append(f"🔥 {t['theme']} · 대금 몰린 {t['n']}종목 · {t['value']:,.0f}억 · 중앙 {t['chg']:+.1f}% · 5일 +10%↑ {t.get('hot5', 0)}종목"
-                 + (" · 🇺🇸 미국장 동반 상승" if t["us"] else ""))
+        L.append(f"🔥 {t['theme']} · {t['n']}종목 · 중앙 {t['chg']:+.1f}%" + (" · 🇺🇸동반" if t["us"] else ""))
         for p in [x for x in res["picks"] if x["theme"] == t["theme"]]:
-            star = "⭐ " if p["trend"] and p["pts"] >= 2 else ""
-            L.append(f"  {star}[{p['role']}] {p['name']}({p['code']}) 전일종가 {p['prev_close']:,.0f}원 "
-                     f"(전일 {p['chg']:+.1f}%) · 전일대금 {p['value']:,.0f}억")
-            sr = []
-            if p["sup"]:
-                sr.append(f"지지 {p['sup']:,.0f}")
-            if p["res"]:
-                sr.append(f"저항 {p['res']:,.0f}")
-            L.append(f"     {' / '.join(sr) or 'S/R 없음'} · 목표 +2% {p['target']:,.0f} · 손절 −1.5% {p['stop']:,.0f}")
-            L.append(f"     {' · '.join(p['notes'][:4])}")
+            star = "⭐" if p["trend"] and p["pts"] >= 2 else "·"
+            L.append(f"{star} {p['role']} {p['name']} {p['prev_close']:,.0f} ({p['chg']:+.1f}%)")
+            L.append(f"   목표 {p['target']:,.0f} / 손절 {p['stop']:,.0f}")
+            sr = " / ".join(x for x in ([f"지지 {p['sup']:,.0f}"] if p["sup"] else []) + ([f"저항 {p['res']:,.0f}"] if p["res"] else []))
             try:
-                L.append("     " + SZ.short_line(SZ.make_plan(p["prev_close"], p["stop"], target=p["target"], rules=cfg), cfg)
-                         .replace("💰 ", "💰 전일 종가 진입 시 "))
+                pl = SZ.make_plan(p["prev_close"], p["stop"], target=p["target"], rules=cfg)
+                q = f"{pl['qty']:,}주" if "risk" in pl else ""
             except Exception:
-                pass
+                q = ""
+            if sr or q:
+                L.append("   " + " · ".join(x for x in (sr, q) if x))
         L.append("")
-    L.append("⏱ 9:05부터 1분봉 눌림·박스 돌파 신호를 따로 보냅니다 (장중 감시 실행 시)")
-    L.append("※ 규칙 기반 자동 선별 · 투자 권유 아님")
+    L += ["⏱ 9:05부터 실시간 테마 기준으로", "🔁 순환 · 🔄 대장 · 🟢 매수 알림이 따로 옵니다",
+          "※ 규칙 기반 · 투자 권유 아님"]
     return "\n".join(L)
 
 

@@ -1523,7 +1523,8 @@ with t_usm:
 def refresh_live_theme():
     import live_theme as LT
     rank, errs = LT.fetch_ranks(client, demo=cfg.get("mode", "demo") == "demo")
-    brd = LT.board(rank, themes, top=8)
+    pv = stocks["전일거래대금(억)"].to_dict() if "전일거래대금(억)" in stocks.columns else None
+    brd = LT.board(rank, themes, top=8, prev_value=pv)
     shown = set(rank["code"]) if len(rank) else set()
     peer = {}
     for b in brd[:5]:
@@ -1547,11 +1548,17 @@ def lt_row(code, name, price, chg, value, key, tag=""):
             show_detail(code)
 
 
+def LT_rv(b):
+    import live_theme as LT
+    return LT.rv_txt(b.get("rv")) or f"{b['value']:,.0f}억"
+
+
 def render_live_theme():
     LTS = S.get("lt")
     if not LTS:
         return
-    st.caption(f"{LTS['at']} 기준 · 거래대금·상승률 상위 {LTS['n']}종목을 대표 테마로 묶음"
+    st.caption(f"{LTS['at']} 기준 · 거래대금·대금증가·상승률 상위 {LTS['n']}종목을 대표 테마로 묶음 "
+               "(순위 = 평소 대비 대금 배수 + 동반 상승 종목 수, 대장 = 상승률×대금 배수 1등)"
                + (f" · 조회 실패: {'; '.join(LTS['errs'])}" if LTS["errs"] else ""))
     if not LTS["board"]:
         st.info("묶이는 테마가 없습니다 (장 시작 전이거나 순위 조회 실패).")
@@ -1559,7 +1566,7 @@ def render_live_theme():
         with st.container(border=True):
             st.markdown(f"<div class='thead'><span class='tn'>{i + 1}. {b['theme']}</span>"
                         f"<span>상위권 {b['n_up']}종목 상승</span><span>중앙 {b['avg']:+.1f}%</span>"
-                        f"<span>거래대금 {b['value']:,.0f}억</span></div>", unsafe_allow_html=True)
+                        f"<span>대금 {LT_rv(b)}</span></div>", unsafe_allow_html=True)
             for j, r in enumerate(b["rows"][:6]):
                 lt_row(r["code"], r["name"], r["price"], r["chg"], r["value"], f"{i}_{j}_{r['code']}",
                        "<span class='tg'>대장</span>" if j == 0 else "")
@@ -1581,7 +1588,7 @@ def _lt_tick():
 
 with t_live:
     st.markdown("<div class='ptitle'>⚡ 실시간 주도 테마</div>", unsafe_allow_html=True)
-    st.caption("지금 거래대금·상승률 상위에 몰린 종목을 대표 테마로 묶었습니다. 4번 조회라 가볍습니다. "
+    st.caption("지금 평소보다 대금이 몰리며 오르는 종목을 대표 테마로 묶었습니다. "
                "종목을 누르면 차트·매수 판단.")
     c1, c2 = st.columns([1, 1])
     lt_auto = c1.toggle("1분마다 자동 갱신", value=False, key="lt_auto")

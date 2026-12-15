@@ -187,4 +187,5 @@ def demo_live_rank(client, market="0000", kind="value"):
     return pd.DataFrame({"code": codes, "name": st.loc[codes, "name"].values,
                          "price": rng.integers(2000, 150000, 30).astype(float),
                          "chg": np.abs(rng.normal(6, 6, 30)) if kind == "fluct" else rng.normal(3, 5, 30),
-                         "value": rng.uniform(50, 3000, 30) * 1e8})
+                         "value": rng.uniform(50, 3000, 30) * 1e8,
+                         "avg_value": rng.uniform(30, 1500, 30) * 1e8})

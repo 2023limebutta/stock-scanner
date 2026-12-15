@@ -45,6 +45,7 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 BAD_NAME = re.compile(r"Warrant|\bRights?\b|\bUnits?\b|Preferred|Pfd|Depositary Shares.*Series|"
                       r"\bNotes?\b|Debenture|Subordinated|Acquisition Corp|\bSPAC\b|Trust Preferred", re.I)
 
+PLAN_CFG: dict = {}
 C = {"min_price": 5.0, "min_value": 20_000_000.0, "band": 2.5, "min_pts": 3, "peak_ratio": 0.5,
      "piv": 5, "fib_lo": 0.5, "fib_hi": 0.786, "vol3": 0.7, "bear20": 13, "big_x": 1.5,
      "top": 30}
@@ -285,30 +286,82 @@ def screen_one(d: pd.DataFrame, how: str) -> dict | None:
             "pattern": cd["in"][0], "sup": sup, "res": res}
 
 
+# ---------------------------------------------------------------- 매매 계획
+PLAN = {"max_loss_usd": 40.0, "unit_usd": 2200.0, "fee_pct": 0.25, "max_stop_pct": 8.0,
+        "gap_chase": 3.0, "hold_days": 10}
+
+
+def plan(r: dict, cfg: dict | None = None) -> dict:
+    """진입 = 전일 종가(매물대 안), 추가 = 매물대 하단 / 손절 = 매물대 하단(또는 바로 아래 SJ2 지지) −1%
+    목표 = 손절폭(1R) 이상 위의 가장 가까운 저항(SJ2 저항·피보 0.382/0.236·1년 고점), 없으면 2R."""
+    c = {**PLAN, **(cfg or {})}
+    e = r["close"]
+    z_lo = r["zone"]["lo"] or e
+    base = z_lo
+    if r["sup"] and z_lo * 0.97 <= r["sup"] < z_lo:
+        base = r["sup"]
+    stop = min(base, e) * 0.99
+    stop = max(stop, e * (1 - c["max_stop_pct"] / 100))
+    risk = e - stop
+    tf = r["tf"]
+    cands = [x for x in ([r["res"]] + [tf["levels"].get(k) for k in (0.5, 0.382, 0.236)] + [tf["hi"]]) if x]
+    far = sorted(x for x in cands if x >= e + risk)
+    tgt = far[0] if far else e + 2 * risk
+    fee = c["fee_pct"] / 100
+    loss_ps = risk + (e + stop) * fee
+    gain_ps = (tgt - e) - (e + tgt) * fee
+    qty = int(max(0, min(c["max_loss_usd"] / loss_ps, c["unit_usd"] / (e * (1 + fee))))) if loss_ps > 0 else 0
+    return {"entry": e, "add": z_lo if z_lo < e * 0.995 else None, "stop": stop, "target": tgt,
+            "half": e + (tgt - e) / 2, "rr": (tgt - e) / risk if risk > 0 else 0,
+            "rr_net": gain_ps / loss_ps if loss_ps > 0 else 0, "qty": qty, "amount": qty * e,
+            "max_loss": qty * loss_ps, "zone_hi": r["zone"]["hi"] or e, "cfg": c}
+
+
+def plan_text(pl: dict) -> list[str]:
+    c = pl["cfg"]
+    e = pl["entry"]
+    pct = lambda x: (x / e - 1) * 100
+    L = [f"   🎯 진입 ${e:,.2f}" + (f" · 추가 ${pl['add']:,.2f}(매물대 하단)" if pl["add"] else "")
+         + f" · 손절 ${pl['stop']:,.2f}({pct(pl['stop']):+.1f}%) · 목표 ${pl['target']:,.2f}({pct(pl['target']):+.1f}%)",
+         f"   💰 손익비 {pl['rr']:.1f} → 비용 뺀 {pl['rr_net']:.1f} · {pl['qty']}주(${pl['amount']:,.0f}) · 손절 시 −${pl['max_loss']:,.0f}"
+         + (" · ⚠ 손익비 1 미만" if pl["rr_net"] < 1 else ""),
+         f"   ⏱ 들어갈 때: 오늘 밤 시가가 ${pl['zone_hi'] * (1 + c['gap_chase'] / 100):,.2f}(매물대 상단 +{c['gap_chase']:.0f}%) 이하일 때만, "
+         f"시가 아래로 눌리면 추가가까지 나눠 매수 · 시가가 손절가 아래면 패스",
+         f"   ⏱ 나올 때: ${pl['half']:,.2f}에서 절반 익절 → 나머지 손절을 진입가로 올림 · 목표 도달 시 전량 · "
+         f"종가가 손절가 아래면 다음 시가 매도 · {c['hold_days']}거래일 지나면 정리"]
+    return L
+
+
 # ---------------------------------------------------------------- 출력
 def text(rows, n_univ, n_data, how, session) -> str:
-    L = [f"🇺🇸 [미장 스캔] {session:%m/%d} 마감 기준 · 한국 {kst_now():%m/%d %H:%M}",
-         f"대상 {n_univ:,}종목 → 시세 {n_data:,} → 통과 {len(rows)} (5일 평균 거래대금 순)",
-         f"매물대 기준: {'SJ2 선' if how == 'sj2' else '종가 고저점(앞뒤 5일)'} · 현재가 ±{C['band']}% 안 {C['min_pts']}개↑ & 최다 구간의 50%↑", ""]
+    """종목당 5줄로 압축 (2026-12-15). 매수·매도 규칙은 종목마다 같아서 맨 아래 한 번만."""
+    L = [f"🇺🇸 미장 스캔 · {session:%m/%d} 마감", f"{n_univ:,}종목 중 통과 {len(rows)} · 대금 순", ""]
     if not rows:
-        return "\n".join(L + ["조건을 모두 통과한 종목 없음"])
+        return "\n".join(L + ["통과 종목 없음"])
+    pc = {**PLAN, **PLAN_CFG}
     for i, (sym, name, sec, r) in enumerate(rows[:C["top"]], 1):
         tf, z = r["tf"], r["zone"]
-        L.append(f"{i}. {sym} {str(name)[:24]} ${r['close']:,.2f} ({r['chg']:+.1f}%) · 5일 대금 ${r['v5'] / 1e6:,.0f}M"
-                 + (f" · {sec}" if sec else ""))
-        L.append(f"   {'상승추세 ✔' if tf['up'] else '추세 아님'} (SMA50 {tf['s50']:,.2f} / SMA200 {tf['s200']:,.2f}) · {r['pattern']}")
-        L.append(f"   매물대 ${z['lo']:,.2f}~{z['hi']:,.2f} ({z['n']}개, 최다 {z['peak']})"
-                 + (f" · SJ2 지지 ${r['sup']:,.2f}" if r["sup"] else "") + (f" / 저항 ${r['res']:,.2f}" if r["res"] else ""))
-        lv = tf["levels"]
-        if not lv:
-            L.append(f"   피보: 1년 고점 ${tf['hi']:,.2f}이 1년 전 시작점이라 이전 저점 없음")
-            L.append("")
-            continue
-        L.append(f"   피보(고점 ${tf['hi']:,.2f} {tf['hi_date']:%y/%m/%d} ↔ 저점 ${tf['lo']:,.2f}) 되돌림 {tf['retr']:.2f} · "
-                 f"0.382 ${lv[0.382]:,.2f} · 0.5 ${lv[0.5]:,.2f} · 0.618 ${lv[0.618]:,.2f} · 0.786 ${lv[0.786]:,.2f}"
-                 + (" · 현재가가 저점 아래(피보 범위 밖)" if tf["retr"] > 1 else ""))
+        pl = r["plan"] = plan(r, PLAN_CFG)
+        e = pl["entry"]
+        pct = lambda x: (x / e - 1) * 100
+        warn = " ⚠손익비<1" if pl["rr_net"] < 1 else ""
+        L.append(f"{i}. {sym} ${e:,.2f} ({r['chg']:+.1f}%){' 📈' if tf['up'] else ''}{warn}")
+        L.append(f"   손절 {pl['stop']:,.2f} ({pct(pl['stop']):+.1f}%) · 목표 {pl['target']:,.2f} ({pct(pl['target']):+.1f}%)")
+        L.append(f"   손익비 {pl['rr_net']:.1f} · {pl['qty']}주 · 손절 시 −${pl['max_loss']:,.0f}")
+        L.append(f"   시가 {pl['zone_hi'] * (1 + pc['gap_chase'] / 100):,.2f}↑ 패스 · {pl['half']:,.2f} 절반 익절"
+                 + (f" · {pl['add']:,.2f} 추가" if pl["add"] else ""))
+        fib = ""
+        if tf["levels"] and tf["retr"] <= 1:
+            k = min(tf["levels"], key=lambda x: abs(tf["levels"][x] - e))
+            fib = f" · 피보 {k} {tf['levels'][k]:,.2f}"
+        L.append(f"   매물대 {z['lo']:,.2f}~{z['hi']:,.2f}{fib}")
         L.append("")
-    L.append("※ 규칙 기반 자동 스캔 · 투자 권유 아님")
+    L += ["📌 규칙 (전 종목 공통)",
+          f"· 시가가 위 '패스' 가격보다 높거나 손절가 아래면 안 삼",
+          "· 절반 익절 후 남은 물량 손절 = 진입가",
+          "· 종가가 손절가 아래면 다음 시가 매도",
+          f"· {pc['hold_days']}거래일 지나면 정리 · 📈 = 상승추세",
+          "※ 규칙 기반 · 투자 권유 아님"]
     return "\n".join(L)
 
 
@@ -382,11 +435,14 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
     pd.DataFrame([{"symbol": s, "name": n, "sector": sec, "close": r["close"], "chg": r["chg"], "v5_usd": r["v5"],
                    "trend_up": r["tf"]["up"], "retr": r["tf"]["retr"], "zone_lo": r["zone"]["lo"], "zone_hi": r["zone"]["hi"],
                    "zone_n": r["zone"]["n"], "sj2_sup": r["sup"], "sj2_res": r["res"], "pattern": r["pattern"],
+                   **({f"plan_{k}": r["plan"][k] for k in ("entry", "add", "stop", "target", "half", "rr", "rr_net", "qty")}
+                      if r.get("plan") else {}),
                    **{f"fib_{k}": v for k, v in r["tf"]["levels"].items()}} for s, n, sec, r in rows]).to_csv(out, index=False, encoding="utf-8-sig")
     # 장중 1시간 점검(us_live)이 읽을 오늘 스캔 종목
     picks = [{"symbol": sym, "name": str(nm), "exch": next((x.exch for x in u.itertuples() if x.symbol == sym), "NAS"),
               "close": r["close"], "zone_lo": r["zone"]["lo"], "zone_hi": r["zone"]["hi"],
-              "sup": r["sup"], "res": r["res"], "fib": {str(k): v for k, v in r["tf"]["levels"].items()}}
+              "sup": r["sup"], "res": r["res"], "fib": {str(k): v for k, v in r["tf"]["levels"].items()},
+              **({k: r["plan"][k] for k in ("entry", "stop", "target", "half")} if r.get("plan") else {})}
              for sym, nm, sec, r in rows[:C["top"]]]
     (data_dir / "us_screen_picks.json").write_text(json.dumps(
         {"day": f"{(session or pd.Timestamp.today()):%Y-%m-%d}", "picks": picks}, ensure_ascii=False), encoding="utf-8")

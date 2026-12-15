@@ -353,6 +353,7 @@ def volume_rank(client: KISClient, market: str = "0000", by: str = "3") -> pd.Da
         "code": r.get("mksc_shrn_iscd", ""), "name": r.get("hts_kor_isnm", ""),
         "price": _num(r.get("stck_prpr")), "chg": _num(r.get("prdy_ctrt")),
         "value": _num(r.get("acml_tr_pbmn")),  # 원
+        "avg_value": _num(r.get("avrg_tr_pbmn")),  # 원 · 평소(평균) 거래대금 → 오늘 몇 배 몰렸는지 계산용
     } for r in (j.get("output") or [])])
 
 
