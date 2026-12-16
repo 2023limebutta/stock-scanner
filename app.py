@@ -1524,7 +1524,8 @@ def refresh_live_theme():
     import live_theme as LT
     rank, errs = LT.fetch_ranks(client, demo=cfg.get("mode", "demo") == "demo")
     pv = stocks["전일거래대금(억)"].to_dict() if "전일거래대금(억)" in stocks.columns else None
-    brd = LT.board(rank, themes, top=8, prev_value=pv)
+    brd = LT.board(rank, themes, top=8, prev_value=pv,
+                   mcap=stocks["시가총액"].to_dict() if "시가총액" in stocks.columns else None)
     shown = set(rank["code"]) if len(rank) else set()
     peer = {}
     for b in brd[:5]:

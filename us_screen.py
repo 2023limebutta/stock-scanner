@@ -47,7 +47,7 @@ BAD_NAME = re.compile(r"Warrant|\bRights?\b|\bUnits?\b|Preferred|Pfd|Depositary 
 
 PLAN_CFG: dict = {}
 C = {"min_price": 5.0, "min_value": 20_000_000.0, "band": 2.5, "min_pts": 3, "peak_ratio": 0.5,
-     "piv": 5, "fib_lo": 0.5, "fib_hi": 0.786, "vol3": 0.7, "bear20": 13, "big_x": 1.5,
+     "piv": 5, "fib_lo": 0.5, "fib_hi": 0.786, "vol3": 0.7, "hold": 0.5, "max_pull": 3, "vol_big": 1.2, "bear20": 13, "big_x": 1.5,
      "top": 30}
 
 
@@ -237,18 +237,45 @@ def candles(d: pd.DataFrame) -> dict:
         if bull[i] and bear[i + 1] and body[i + 1] > body[i]:
             why_out.append(f"{d.index[i]:%m/%d} 양봉 뒤 더 큰 음봉")
             break
-    for i in range(n - 5, n - 1):               # 통과 패턴
+    # 통과 패턴 (2026-12-15 보강): 큰 양봉 → 작은 음봉 / 몸통 줄어드는 양봉
+    #  + 버팀: 이후 종가가 모두 큰 양봉 몸통의 hold(50%) 위
+    #  + 기간: 이후 음봉 max_pull(3)개 이하
+    #  + 거래량: 이후 음봉 날 거래량 < 큰 양봉 날 거래량
+    #  + 돈: 큰 양봉 날 대금 ≥ 20일 평균 대금 × vol_big(1.2)  (← 기존 '최근 3일 대금' 대신)
+    vol = d["volume"].to_numpy(float)
+    val = c * vol
+    fail = []
+    for i in range(n - 5, n - 1):
         if not big[i]:
             continue
+        tag = ""
         if bear[i + 1] and body[i + 1] < body[i]:
-            why_in.append(f"{d.index[i]:%m/%d} 큰 양봉 → 작은 음봉")
+            tag = "큰 양봉 → 작은 음봉"
+        else:
+            j, prev, ok = i + 1, body[i], False
+            while j < n and bull[j] and body[j] < prev:
+                ok, prev, j = True, body[j], j + 1
+            if ok:
+                tag = f"큰 양봉 → 몸통 줄어드는 양봉 {j - i - 1}개"
+        if not tag:
+            continue
+        after = slice(i + 1, n)
+        mid = o[i] + body[i] * C["hold"]
+        nb = int(bear[after].sum())
+        avg20 = val[max(0, i - 20):i].mean() if i >= 5 else val[:i + 1].mean()
+        if (c[after] < mid).any():
+            fail.append(f"{d.index[i]:%m/%d} 큰 양봉 절반 이탈")
+        elif nb > C["max_pull"]:
+            fail.append(f"{d.index[i]:%m/%d} 큰 양봉 뒤 음봉 {nb}개")
+        elif (vol[after][bear[after]] >= vol[i]).any():
+            fail.append(f"{d.index[i]:%m/%d} 눌림 거래량 ≥ 큰 양봉")
+        elif val[i] < avg20 * C["vol_big"]:
+            fail.append(f"{d.index[i]:%m/%d} 큰 양봉 날 대금 약함")
+        else:
+            why_in.append(f"{d.index[i]:%m/%d} {tag}" + (f" · 이후 음봉 {nb}개" if nb else ""))
             break
-        j, prev, ok = i + 1, body[i], False
-        while j < n and bull[j] and body[j] < prev:
-            ok, prev, j = True, body[j], j + 1
-        if ok:
-            why_in.append(f"{d.index[i]:%m/%d} 큰 양봉 → 몸통 줄어드는 양봉 {j - i - 1}개")
-            break
+    if not why_in and fail:
+        why_out.append(fail[-1])
     return {"out": why_out, "in": why_in, "normal": normal}
 
 
@@ -263,8 +290,6 @@ def screen_one(d: pd.DataFrame, how: str) -> dict | None:
     if val.tail(20).mean() < C["min_value"]:
         return {"reason": "20일 대금 < $2,000만"}
     v5 = val.tail(5).mean()
-    if not (val.tail(3) >= v5 * C["vol3"]).all():
-        return {"reason": "최근 3일 대금 감소"}
     cd = candles(d)
     if cd["out"]:
         return {"reason": cd["out"][0]}
@@ -339,27 +364,25 @@ def text(rows, n_univ, n_data, how, session) -> str:
     if not rows:
         return "\n".join(L + ["통과 종목 없음"])
     pc = {**PLAN, **PLAN_CFG}
+    import card as K
     for i, (sym, name, sec, r) in enumerate(rows[:C["top"]], 1):
         tf, z = r["tf"], r["zone"]
         pl = r["plan"] = plan(r, PLAN_CFG)
         e = pl["entry"]
-        pct = lambda x: (x / e - 1) * 100
-        warn = " ⚠손익비<1" if pl["rr_net"] < 1 else ""
-        L.append(f"{i}. {sym} ${e:,.2f} ({r['chg']:+.1f}%){' 📈' if tf['up'] else ''}{warn}")
-        L.append(f"   손절 {pl['stop']:,.2f} ({pct(pl['stop']):+.1f}%) · 목표 {pl['target']:,.2f} ({pct(pl['target']):+.1f}%)")
-        L.append(f"   손익비 {pl['rr_net']:.1f} · {pl['qty']}주 · 손절 시 −${pl['max_loss']:,.0f}")
-        L.append(f"   시가 {pl['zone_hi'] * (1 + pc['gap_chase'] / 100):,.2f}↑ 패스 · {pl['half']:,.2f} 절반 익절"
-                 + (f" · {pl['add']:,.2f} 추가" if pl["add"] else ""))
+        chase = pl["zone_hi"] * (1 + pc["gap_chase"] / 100)
+        lo = pl["add"] or e
+        buy = f"오늘 밤 ${lo:,.2f}~{chase:,.2f} 사이 (나눠서) · 시가가 {chase:,.2f} 넘으면 패스"
+        money = f"{pl['qty']}주 · 손절 시 −${pl['max_loss']:,.0f} · 손익비 {pl['rr_net']:.1f}" + (" ⚠1 미만" if pl["rr_net"] < 1 else "")
         fib = ""
         if tf["levels"] and tf["retr"] <= 1:
             k = min(tf["levels"], key=lambda x: abs(tf["levels"][x] - e))
-            fib = f" · 피보 {k} {tf['levels'][k]:,.2f}"
-        L.append(f"   매물대 {z['lo']:,.2f}~{z['hi']:,.2f}{fib}")
+            fib = f" · 피보 {k}"
+        L += K.card(f"{i}. {sym} ${e:,.2f} ({r['chg']:+.1f}%)" + (" 📈" if tf["up"] else ""), buy, pl["stop"], pl["target"], e, True,
+                    money=money, tgt_note=f"${pl['half']:,.2f}에서 절반", why=f"{r['pattern']} · 매물대 {z['lo']:,.2f}~{z['hi']:,.2f}{fib}")
         L.append("")
-    L += ["📌 규칙 (전 종목 공통)",
-          f"· 시가가 위 '패스' 가격보다 높거나 손절가 아래면 안 삼",
+    L += ["📋 공통 규칙",
           "· 절반 익절 후 남은 물량 손절 = 진입가",
-          "· 종가가 손절가 아래면 다음 시가 매도",
+          "· 손절은 종가 기준 → 다음 시가 매도",
           f"· {pc['hold_days']}거래일 지나면 정리 · 📈 = 상승추세",
           "※ 규칙 기반 · 투자 권유 아님"]
     return "\n".join(L)

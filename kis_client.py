@@ -152,7 +152,12 @@ class KISClient:
     def minute_chart(self, code: str, hhmmss: str) -> pd.DataFrame:
         """당일 1분봉 — hhmmss 이전 30개 (FHKST03010200)."""
         rows = []
-        for mk in self._mkts():
+        # 같은 종목은 하루 종일 같은 시장(통합 UN 또는 KRX J) 1분봉만 씀 — 섞이면 진입가·고가·저가가 어긋남 (2026-12-16)
+        mm = getattr(self, "_min_mkt", None)
+        if mm is None:
+            mm = self._min_mkt = {}
+        order = [mm[code]] if code in mm else self._mkts()
+        for mk in order:
             try:
                 j = self.get("/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice", "FHKST03010200",
                              {"FID_ETC_CLS_CODE": "", "FID_COND_MRKT_DIV_CODE": mk, "FID_INPUT_ISCD": code,
@@ -161,6 +166,7 @@ class KISClient:
                 continue
             rows = [r for r in (j.get("output2") or []) if r.get("stck_cntg_hour") and _num(r.get("stck_prpr")) > 0]
             if rows:
+                mm.setdefault(code, mk)
                 break
         if not rows:
             return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])

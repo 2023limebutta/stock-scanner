@@ -156,3 +156,16 @@ def build_primary(raw: pd.DataFrame, stocks: pd.DataFrame | None = None) -> pd.D
 
 def all_main_names() -> list[str]:
     return [name for _, name, _ in MAIN]
+
+
+def build_all(raw: pd.DataFrame) -> dict:
+    """종목 → 속한 대표 테마 '전부'(세부 테마 하나하나를 대표 테마로 바꿔 모음).
+    에스피소프트처럼 보안·AI에 동시에 걸친 종목의 '겹침'을 세려고 씀 (2026-12-16)."""
+    raw = raw[raw["theme"].map(is_business)]
+    out = {}
+    for c, g in raw.groupby("code")["theme"]:
+        ts = {main_of([t])[0] for t in g}
+        ts.discard(None)
+        if ts:
+            out[c] = ts
+    return out

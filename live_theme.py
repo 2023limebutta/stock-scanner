@@ -54,11 +54,12 @@ def session_frac(hm: str | None = None) -> float:
     return min(max(mins, 20) / 390, 1.0)   # 장 초반 20분은 20분으로 쳐서 배수가 과하게 튀지 않게
 
 
-LB = {"chase_max": 15.0, "min_up": 2.0}   # 대장 후보: 당일 +15% 넘었거나 +2% 미만이면 제외
+LB = {"chase_max": 15.0, "min_up": 2.0, "max_mcap_eok": 5000, "overlap_bonus": 0.3}   # 대장 후보: 당일 +15% 넘었거나 +2% 미만이면 제외
 
 
 def board(rank: pd.DataFrame, themes: pd.DataFrame, top: int = 8, hm: str | None = None,
-          prev_value: dict | None = None, rules: dict | None = None) -> list[dict]:
+          prev_value: dict | None = None, rules: dict | None = None, mcap: dict | None = None,
+          multi: dict | None = None) -> list[dict]:
     """순위 종목을 대표 테마로 묶어 점수순.
     점수 = +2% 넘게 오르는 종목 수×2 + log2(상대 대금 중앙값)×2 + 상승 종목 평균 등락률×0.2  (절대 대금은 안 씀)
     상대 대금 = 오늘 누적 대금 ÷ (평소 하루 대금 × 장 경과 비율). 평소 대금이 없으면 전일 대금(prev_value, 억)으로."""
@@ -74,6 +75,9 @@ def board(rank: pd.DataFrame, themes: pd.DataFrame, top: int = 8, hm: str | None
     r["rv"] = (r["value"] / (avg * frac)).where(avg > 0)
     rvf = r["rv"].fillna(1.0).clip(0.2, 30)
     r["power"] = r["chg"].clip(lower=0, upper=R["chase_max"]) * (1 + rvf.apply(math.log2).clip(lower=0))
+    # 대장 후보는 시총 상한 안 소형주만 (테마 점수 계산엔 전부 씀) — 2026-12-16
+    r["big"] = r["code"].map(mcap).fillna(0) > R["max_mcap_eok"] if (mcap and R["max_mcap_eok"]) else False
+    r["overlap"] = [[] for _ in range(len(r))]
     out = []
     for t, g in r.groupby("theme"):
         up = g[g["chg"] >= R["min_up"]]
@@ -81,7 +85,7 @@ def board(rank: pd.DataFrame, themes: pd.DataFrame, top: int = 8, hm: str | None
             continue
         rv_med = float(up["rv"].median()) if up["rv"].notna().any() else 1.0
         score = len(up) * 2 + math.log2(min(max(rv_med, 0.5), 30)) * 2 + up["chg"].clip(upper=20).mean() * 0.2
-        ok = g[(g["chg"] >= R["min_up"]) & (g["chg"] <= R["chase_max"])]
+        ok = g[(g["chg"] >= R["min_up"]) & (g["chg"] <= R["chase_max"]) & ~g["big"]]
         rows = pd.concat([ok.sort_values("power", ascending=False),
                           g.drop(ok.index).sort_values("chg", ascending=False)])
         out.append({"theme": t, "score": score, "n": len(g), "n_up": len(up), "avg": g["chg"].median(),
@@ -89,6 +93,17 @@ def board(rank: pd.DataFrame, themes: pd.DataFrame, top: int = 8, hm: str | None
                     "leader": ok.sort_values("power", ascending=False).iloc[0]["code"] if len(ok) else None,
                     "rows": rows.to_dict("records")})
     out.sort(key=lambda x: -x["score"])
+    if multi:   # 상위 5 테마 중 2개 이상에 걸친 종목 → 대장 점수 가점 (보안+AI 등)
+        hot = {b["theme"] for b in out[:5]}
+        for b in out:
+            for x in b["rows"]:
+                x["overlap"] = sorted(multi.get(x["code"], set()) & hot)
+                x["power"] = x.get("power", 0) * (1 + R["overlap_bonus"] * max(len(x["overlap"]) - 1, 0))
+            okr = [x for x in b["rows"] if R["min_up"] <= x["chg"] <= R["chase_max"] and not x.get("big")]
+            if okr:
+                okr.sort(key=lambda x: -x["power"])
+                b["leader"] = okr[0]["code"]
+                b["rows"] = okr + [x for x in b["rows"] if x not in okr]
     for i, b in enumerate(out, 1):
         b["rank"] = i
     return out[:top]

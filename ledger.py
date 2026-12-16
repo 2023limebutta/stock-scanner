@@ -28,6 +28,20 @@ def _first_touch(after: pd.DataFrame, price: float, up: bool):
     return hit.idxmax()
 
 
+def clean_bars(m: pd.DataFrame, wick: float = 5.0) -> tuple[pd.DataFrame, int]:
+    """1분봉 고가·저가가 그 봉 시가·종가에서 ±wick% 넘게 튀면 데이터 오류로 보고 잘라냄.
+    (12/11~16 장부: 진입 봉 저가가 −10~−20%로 찍혀 전부 손절 처리된 문제)"""
+    if m is None or m.empty:
+        return m, 0
+    m = m.copy()
+    hi_ok = m[["open", "close"]].max(axis=1) * (1 + wick / 100)
+    lo_ok = m[["open", "close"]].min(axis=1) * (1 - wick / 100)
+    bad = int(((m["high"] > hi_ok) | (m["low"] < lo_ok)).sum())
+    m["high"] = m["high"].clip(upper=hi_ok)
+    m["low"] = m["low"].clip(lower=lo_ok)
+    return m, bad
+
+
 def evaluate(m: pd.DataFrame, entry_time: str, entry: float, target_pct: float | None = None,
              stops=None, fee=None, end_hm: str = "1510", include_entry_bar: bool = False) -> dict:
     """진입(HH:MM 봉 종가) 이후 1분봉으로 결과를 판정.
@@ -37,10 +51,11 @@ def evaluate(m: pd.DataFrame, entry_time: str, entry: float, target_pct: float |
     tp = LG["target"] if target_pct is None else target_pct
     stops = stops or LG["stops"]
     fee = LG["fee"] if fee is None else fee
+    m, bad = clean_bars(m)
     hm = m.index.strftime("%H:%M")
     # include_entry_bar=True: 장중 알림과 똑같이 진입한 1분봉부터 판정 (프로그램 신호)
     after = m[((hm >= entry_time) if include_entry_bar else (hm > entry_time)) & (m.index.strftime("%H%M") <= end_hm)]
-    out = {"entry": entry, "entry_time": entry_time}
+    out = {"entry": entry, "entry_time": entry_time, "bad_bars": bad}
     if after.empty:
         out.update(high=entry, high_t="", low=entry, low_t="", tp_t="", last=entry, scen={})
         for s in stops:
@@ -69,7 +84,8 @@ def row(day: str, code: str, name: str, src: str, kind: str, ev: dict, extra: di
     r = {"day": day, "code": code, "name": name, "src": src, "kind": kind,
          "entry_time": ev["entry_time"], "entry": round(ev["entry"], 2),
          "high": round(ev["high"], 2), "high_t": ev["high_t"], "low": round(ev["low"], 2), "low_t": ev["low_t"],
-         "mae": round((ev["low"] / ev["entry"] - 1) * 100, 2), "tp_t": ev["tp_t"], "last": round(ev["last"], 2)}
+         "mae": round((ev["low"] / ev["entry"] - 1) * 100, 2), "tp_t": ev["tp_t"], "last": round(ev["last"], 2),
+         "bad_bars": ev.get("bad_bars", 0)}
     for s, v in ev["scen"].items():
         r[f"sl{s:g}"] = v["result"]
         r[f"ret{s:g}"] = v["ret"]

@@ -18,7 +18,7 @@ def demo_master(n=300):
         "market": rng.choice(["KOSPI", "KOSDAQ"], n),
         "기준가": rng.integers(2000, 150000, n).astype(float),
         "전일거래량": rng.integers(50_000, 3_000_000, n).astype(float),
-        "시가총액": rng.integers(300, 50000, n).astype(float),
+        "시가총액": (rng.integers(300, 5000, n) * rng.choice([1, 1, 1, 10], n)).astype(float),
         "시장경고": "00", "단기과열": "0", "관리종목": "N",
     }, index=pd.Index(codes, name="code"))
     stocks["전일거래대금(억)"] = stocks["기준가"] * stocks["전일거래량"] / 1e8

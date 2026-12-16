@@ -30,11 +30,16 @@ DT = {
     "min_vx": 2.0,          # 전일 거래대금이 자기 20일 평균의 몇 배 이상 (평소 대비 '몰린' 돈 — 대형주 상시 대금 제외)
     "min_chg": 3.0,         # 전일 등락률 하한 %
     "min_members": 2,       # 테마로 인정할 최소 유입 종목 수 (한 종목만 오른 건 개별 등락)
-    "max_mcap_eok": 0,      # 시총 상한(억). 0 = 제한 없음
+    "max_mcap_eok": 5000,   # 시총 상한(억). 0 = 제한 없음 (2026-12-16: 소형 테마주 위주로 0→5000)
+    "overlap_bonus": 0.3,   # 상위 테마 2개 이상에 걸친 종목 가점 (겹친 테마 1개당 +30%)
+    "stop_max": 3.0,        # 손절 최대폭 % (손절 = 지지선 아래, 단 stop~stop_max 사이)
+    "rr_min": 1.5,          # 목표 = max(target%, 손절폭×1.5)
+    "jump_chg": 20.0,       # 상따·눌림 후보: 전일 +20% 이상
+    "jump_n": 3,
     "top_themes": 3,
     "per_theme": 2,         # 테마당 대장·2등
-    "target": 2.0,          # 목표 %
-    "stop": 1.5,            # 최대 손절 %
+    "target": 3.0,          # 목표 %
+    "stop": 1.5,            # 손절 최소폭 %
     "gap_chase": 12.0,      # 08:30 예상 갭이 이 이상이면 추격 금지
     "start": "0905",        # 장중 신호 시작 (시초 3~5분 흔들림 피함)
     "end": "1500",
@@ -43,7 +48,10 @@ DT = {
     "lead_hi": 15.0,        # 가점: 60일 고점 대비 몇 % 안
     "max_signals": 3,       # 종목당 하루 최대 매수 신호
     "relive_min": 10,
-    "chase_max": 15.0,      # 당일 +15% 넘게 오른 종목은 추격 매수 안 함       # 장중 몇 분마다 실시간 주도주를 다시 뽑을지
+    "chase_max": 15.0,      # 전일 대비 +15% 넘게 오른 뒤엔 신규 매수 안 함
+    "vwap_max": 0,          # (끔) 넣으면: 현재가가 VWAP보다 이 % 넘게 위면 매수 안 함
+    "open_max": 0,          # (끔) 넣으면: 오늘 시가보다 이 % 넘게 오른 뒤엔 매수 안 함
+    "confirm_bars": 3,      # 신호 후 몇 분 안에 신호 봉 고가를 넘어야 매수
     "watch_max": 10,        # 장중 동시에 감시할 최대 종목 수
     "live_end": "1450",     # 장중 감시 끝 (GitHub 작업은 최대 6시간 → 08:57 시작이면 14:50이 한계)
 }
@@ -183,13 +191,38 @@ def chart_check(df: pd.DataFrame, wk: pd.DataFrame | None, rules: dict | None = 
     return {"pts": pts, "trend": tr_ok, "notes": notes, "sup": sup, "res": res, "lines": lv["lines"], "close": c}
 
 
-def build_picks(client, hist, stocks, themes, us_hot=None, rules=None, weekly=True) -> dict:
+def jump_cands(hist, stocks, themes, rules=None) -> list[dict]:
+    """상따·눌림 후보: 전일 +20%↑ 소형주(시총 상한 안), 대금 100억↑. 상한가(+29%)는 '상따', 나머지는 '눌림'."""
+    R = {**DT, **(rules or {})}
+    th = themes.drop_duplicates("code").set_index("code")["theme"]
+    mcap = stocks["시가총액"] if "시가총액" in stocks.columns else pd.Series(dtype=float)
+    out = []
+    for code, df in hist.items():
+        if len(df) < 22:
+            continue
+        c, o = df["close"].iloc[-1], df["open"].iloc[-1]
+        chg = (c / df["close"].iloc[-2] - 1) * 100
+        v = df["value"].iloc[-1] / 1e8
+        if chg < R["jump_chg"] or v < R["min_value_eok"] or (R["max_mcap_eok"] and mcap.get(code, 0) > R["max_mcap_eok"]):
+            continue
+        out.append({"code": code, "theme": th.get(code, "기타"), "chg": chg, "value": v, "close": c, "open": o,
+                    "limit": bool(chg >= 29.0)})
+    out.sort(key=lambda x: (-x["limit"], -x["value"]))
+    return out[: R["jump_n"]]
+
+
+def build_picks(client, hist, stocks, themes, us_hot=None, rules=None, weekly=True, multi=None) -> dict:
     R = {**DT, **(rules or {})}
     cap = (rules or {}).get("max_price", 0) or 0
     tops = inflow_themes(hist, stocks, themes, us_hot, R)
+    top_names = {t["theme"] for t in tops}
     picks = []
     for ti, t in enumerate(tops):
         k = 0
+        if multi:   # 상위 테마 여러 개에 걸친 종목을 앞으로 (보안+AI 등)
+            for m in t["members"]:
+                m["overlap"] = sorted(multi.get(m["code"], set()) & top_names)
+            t["members"].sort(key=lambda m: -m["value"] * (1 + R["overlap_bonus"] * max(len(m["overlap"]) - 1, 0)))
         for m in t["members"]:
             if k >= R["per_theme"]:
                 break
@@ -208,8 +241,29 @@ def build_picks(client, hist, stocks, themes, us_hot=None, rules=None, weekly=Tr
                 "sup": cc["sup"][0] if cc["sup"] else None, "res": cc["res"][0] if cc["res"] else None,
                 "lines": [(round(v, 2), n) for v, n in cc["lines"] if 0.85 * c < v < 1.2 * c],
                 "target": fit(c * (1 + R["target"] / 100), up=True), "stop": fit(c * (1 - R["stop"] / 100)),
+                "overlap": m.get("overlap", []),
             })
             k += 1
+    have = {p["code"] for p in picks}
+    for j in jump_cands(hist, stocks, themes, R):
+        if j["code"] in have:
+            continue
+        df = hist[j["code"]]
+        cc = chart_check(df, None, R, None)
+        c = j["close"]
+        mid = fit((j["open"] + c) / 2)                       # 큰 양봉 몸통 절반 = 눌림 지정가
+        role = "상따" if j["limit"] else "눌림"
+        buy = c if j["limit"] else mid
+        picks.append({
+            "code": j["code"], "name": stocks.loc[j["code"], "name"] if j["code"] in stocks.index else j["code"],
+            "theme": j["theme"], "theme_rank": 0, "role": role, "us": False, "jump": True,
+            "prev_close": c, "value": j["value"], "chg": j["chg"], "vx": 0,
+            "pts": cc["pts"], "trend": cc["trend"], "notes": cc["notes"],
+            "sup": cc["sup"][0] if cc["sup"] else None, "res": cc["res"][0] if cc["res"] else None,
+            "lines": [(round(v, 2), n) for v, n in cc["lines"] if 0.85 * c < v < 1.2 * c] + [(mid, "몸통 절반")],
+            "buy": buy, "target": fit(buy * 1.05, up=True), "target2": fit(buy * 1.10, up=True),
+            "stop": fit(buy * 0.97), "overlap": [],
+        })
     return {"themes": [{k: v for k, v in t.items() if k != "members"} for t in tops], "picks": picks}
 
 
@@ -238,22 +292,33 @@ def telegram_text(res: dict, now_str: str, us_line: str = "", cfg: dict | None =
         L += [us_line, ""]
     if not res["picks"]:
         return "\n".join(L + ["어제 대금 몰린 테마 없음", "→ 장중 🔁·🔄 알림만 보세요"])
+    import card as K
+    R = {**DT, **(cfg or {}).get("dt", {})} if isinstance(cfg, dict) else dict(DT)
     for t in res["themes"]:
         L.append(f"🔥 {t['theme']} · {t['n']}종목 · 중앙 {t['chg']:+.1f}%" + (" · 🇺🇸동반" if t["us"] else ""))
-        for p in [x for x in res["picks"] if x["theme"] == t["theme"]]:
-            star = "⭐" if p["trend"] and p["pts"] >= 2 else "·"
-            L.append(f"{star} {p['role']} {p['name']} {p['prev_close']:,.0f} ({p['chg']:+.1f}%)")
-            L.append(f"   목표 {p['target']:,.0f} / 손절 {p['stop']:,.0f}")
-            sr = " / ".join(x for x in ([f"지지 {p['sup']:,.0f}"] if p["sup"] else []) + ([f"저항 {p['res']:,.0f}"] if p["res"] else []))
-            try:
-                pl = SZ.make_plan(p["prev_close"], p["stop"], target=p["target"], rules=cfg)
-                q = f"{pl['qty']:,}주" if "risk" in pl else ""
-            except Exception:
-                q = ""
-            if sr or q:
-                L.append("   " + " · ".join(x for x in (sr, q) if x))
         L.append("")
-    L += ["⏱ 9:05부터 실시간 테마 기준으로", "🔁 순환 · 🔄 대장 · 🟢 매수 알림이 따로 옵니다",
+        for p in [x for x in res["picks"] if x["theme"] == t["theme"] and not x.get("jump")]:
+            star = "⭐" if p["trend"] and p["pts"] >= 2 else "·"
+            ov = f" 🔗{'+'.join(p['overlap'])}" if len(p.get("overlap") or []) >= 2 else ""
+            L += K.card(f"{star} {p['role']} {p['name']} {p['prev_close']:,.0f} (전일 {p['chg']:+.1f}%){ov}",
+                        f"장중 🟡 신호 때 (9:05~ · 갭 +{R['gap_chase']:.0f}%↑면 추격 금지)", None, None, None, False,
+                        stop_note=f"신호가 −{R['stop']:g}~{R['stop_max']:g}% (지지선 아래)" + (f" · 지지 {p['sup']:,.0f}" if p["sup"] else ""),
+                        tgt_note=f"신호가 +{R['target']:g}%↑" + (f" · 저항 {p['res']:,.0f}" if p["res"] else ""),
+                        why=" · ".join(p["notes"][:2]))
+            L.append("")
+    jp = [x for x in res["picks"] if x.get("jump")]
+    if jp:
+        L += ["🚀 상따·눌림 후보 (전일 급등 소형주)", ""]
+        for p in jp:
+            if p["role"] == "상따":
+                buy = f"시가 갭 0~+10%면 시가 근처 · 갭 하락하면 패스"
+            else:
+                buy = f"{p['buy']:,.0f}원 지정가 (어제 양봉 몸통 절반)"
+            L += K.card(f"🚀 {p['role']} {p['name']} {p['prev_close']:,.0f} (전일 {p['chg']:+.1f}%) · {p['theme']}",
+                        buy, p["stop"], p["target"], p["buy"], False, tgt_note=f"2차 {p['target2']:,.0f}",
+                        why="상한가 다음 날 갭 노림" if p["role"] == "상따" else "급등 후 첫 눌림")
+            L.append("")
+    L += ["⏱ 정확한 매수가·손절가·수량은 장중 🟡 알림에", "🔁 순환 · 🔄 대장 알림도 따로 옵니다",
           "※ 규칙 기반 · 투자 권유 아님"]
     return "\n".join(L)
 
@@ -292,7 +357,12 @@ def minute_state(m: pd.DataFrame, levels: list[float] | None = None, rules=None)
     sig = None
     vwap_up = vwap[i] > vwap[max(0, i - 15)]          # VWAP 자체가 오르는 중 (하락하는 날 눌림 매수 방지)
     day_up = c[i] >= o[0]                             # 시가 위 (시가 아래로 무너진 날 제외)
-    if above >= 0.7 and vwap_up and day_up and ma20[i] > ma20[i - 5] and touched and c[i] >= o[i] and c[i] > l[i]:
+    # 너무 오른 자리 금지 — 기본 꺼짐 (2026-12-16 사용자: 대장은 그대로 뽑기)
+    stretched = (R.get("vwap_max", 0) > 0 and c[i] > vwap[i] * (1 + R["vwap_max"] / 100)) or \
+                (R.get("open_max", 0) > 0 and c[i] > o[0] * (1 + R["open_max"] / 100))
+    if stretched:
+        pass
+    elif above >= 0.7 and vwap_up and day_up and ma20[i] > ma20[i - 5] and touched and c[i] >= o[i] and c[i] > l[i]:
         nm, x = max(touched, key=lambda t: t[1])
         sig = ("눌림 매수", nm, x)
     elif box and trend and c[i] > bh and v[i] >= vavg * R["vol_x"]:
@@ -303,14 +373,17 @@ def minute_state(m: pd.DataFrame, levels: list[float] | None = None, rules=None)
 
 
 def plan_from_signal(st: dict, rules=None) -> dict:
+    """손절 = 지지선 −0.7%, 단 진입가 −stop%(1.5) ~ −stop_max%(3) 사이로 맞춤 (2026-12-16: 너무 가까운 손절 수정)
+    목표 = 진입가 +target%(3) 와 손절폭×rr_min(1.5) 중 큰 쪽."""
     R = {**DT, **(rules or {})}
     entry = st["price"]
     kind, nm, lv = st["sig"]
-    stop = max(fit(lv * 0.995), fit(entry * (1 - R["stop"] / 100)))
-    if stop >= entry:
-        stop = fit(entry * (1 - R["stop"] / 100))
+    near, far = entry * (1 - R["stop"] / 100), entry * (1 - R["stop_max"] / 100)
+    stop = fit(min(max(lv * 0.993, far), near))
+    risk = entry - stop
+    target = fit(max(entry * (1 + R["target"] / 100), entry + risk * R["rr_min"]), up=True)
     return {"kind": kind, "basis": nm, "level": lv, "entry": entry, "stop": stop,
-            "target": fit(entry * (1 + R["target"] / 100), up=True), "time": str(st["time"])[11:16]}
+            "target": target, "time": str(st["time"])[11:16]}
 
 
 def backtest_minutes(m: pd.DataFrame, levels=None, rules=None) -> list[dict]:

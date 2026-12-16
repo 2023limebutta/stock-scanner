@@ -128,6 +128,23 @@ def _fmt_stock(sym, a):
     return " · ".join(parts)
 
 
+def star_card(sym: str, a: dict, sz: dict | None) -> list[str]:
+    """⭐ 종목을 국장과 같은 카드 모양으로."""
+    import card as K
+    pl = us_plan(a, sz)
+    why = " · ".join(x for x in (
+        "추세✔" if a["trend"] else "",
+        {"today": "박스 돌파", "retest": "박스 상단 재테스트", "hold": "박스 돌파 유지"}.get((a["box"] or {}).get("status"), ""),
+        a["fib_txt"] or "") if x)
+    head = f"⭐ {sym} ${a['close']:,.2f} ({a['d1']:+.1f}%)"
+    if not pl:
+        return K.card(head, "보류 — 바로 아래 지지가 없어 손절 기준 없음", None, None, None, True, why=why)
+    e = pl["entry"]
+    money = f"{pl['qty']}주 · 손절 시 −${pl['max_loss']:,.0f} · 손익비 {pl['rr_net']:.1f}" + (" ⚠" + ", ".join(pl["warn"]) if pl["warn"] else "")
+    return K.card(head, f"오늘 밤 ${e:,.2f} 근처 · 시가 ${e * 1.03:,.2f}(+3%) 넘으면 패스",
+                  pl["stop"], pl["target"], e, True, money=money, why=why)
+
+
 def telegram_text(res: dict, now_kst) -> str:
     sb = res["sectors"]
     ss = res["session"]
@@ -146,16 +163,16 @@ def telegram_text(res: dict, now_kst) -> str:
             L.append(f"▶ {r.sector}({r.etf}) 종목")
             for h in sorted(r.holdings, key=lambda x: -res["stocks"][x]["d1"] if x in res["stocks"] else 0):
                 if h in res["stocks"]:
-                    L.append("  " + _fmt_stock(h, res["stocks"][h]))
-                    if res["stocks"][h]["star"]:
-                        L.append("     " + plan_line(us_plan(res["stocks"][h], res.get("sz"))))
+                    a = res["stocks"][h]
+                    L.append(f"  {h} ${a['close']:,.2f} ({a['d1']:+.1f}%)" + (" ⭐" if a["star"] else ""))
             L.append("")
     stars = [(s, a) for s, a in res["stocks"].items() if a["star"]]
     stars.sort(key=lambda x: -x[1]["d1"])
-    L.append("⭐ 전체 섹터 중 차트 조건 충족 (일봉 상승추세 + 박스 돌파·재테스트 또는 피보 레벨 돌파)")
+    L.append("⭐ 매수 후보 (상승추세 + 박스 돌파·재테스트 또는 피보 돌파)")
+    L.append("")
     for s_, a in stars[:8]:
-        L.append("  " + _fmt_stock(s_, a))
-        L.append("     " + plan_line(us_plan(a, res.get("sz"))))
+        L += star_card(s_, a, res.get("sz"))
+        L.append("")
     if not stars:
         L.append("  없음")
     L += ["", "※ 스윙 참고용 · 규칙 기반 자동 분석 · 투자 권유 아님"]
