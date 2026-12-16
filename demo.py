@@ -92,9 +92,13 @@ class FakeClient:
         df["value"] = df["close"] * df["volume"]
         return df
 
-    def daily_chart(self, code, start, end):
+    def daily_chart(self, code, start, end, period="D"):
         df = self._series(code)
         df = df[(df.index >= pd.Timestamp(start)) & (df.index <= pd.Timestamp(end))]
+        if period == "M":
+            g = df.resample("ME")
+            df = pd.DataFrame({"open": g["open"].first(), "high": g["high"].max(), "low": g["low"].min(),
+                               "close": g["close"].last(), "volume": g["volume"].sum(), "value": g["value"].sum()}).dropna()
         return df.tail(100)
 
     def weekly_chart(self, code, start, end):

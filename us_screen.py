@@ -317,7 +317,8 @@ LV = {"touch_lo": -1.0, "touch_hi": 3.0, "wait_hi": 10.0, "stop_below": 2.0, "rr
 US_SJ = {"sj_abs": 0.03, "touch_pct": 0.5, "min_box": 10.0}
 
 
-def regime(daily, weekly, monthly) -> dict:
+def regime(daily, weekly, monthly, sj_p: dict | None = None) -> dict:
+    """국장도 같이 씀 (sj_p = SJ2 설정: 미장 US_SJ / 국장 기본값)."""
     import fib
     import sj2
     c = float(daily["close"].iloc[-1])
@@ -335,7 +336,8 @@ def regime(daily, weekly, monthly) -> dict:
         solid = [(f"마스 {k}선", v) for k, v in mas["levels"].items()]
         return {"mode": "마스 상승채널", "solid": sorted(solid, key=lambda x: x[1]), "mid": [], "mas": mas, "bl": None,
                 "mset": mset}
-    bl = sj2.baselines(weekly if weekly is not None and len(weekly) >= 20 else sj2.to_weekly(daily), c, US_SJ)
+    bl = sj2.baselines(weekly if weekly is not None and len(weekly) >= 20 else sj2.to_weekly(daily), c,
+                       US_SJ if sj_p is None else sj_p)
     if not bl["channel"]:
         return {"mode": "없음", "solid": [], "mid": [], "mas": mas, "bl": bl, "mset": mset}
     nm = lambda n: "SJ2 기준선" if n == "기준선" else f"SJ2 {n}선"

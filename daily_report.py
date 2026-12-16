@@ -186,8 +186,9 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
             try:
                 d = client.daily_chart(lead["code"], (now() - __import__("datetime").timedelta(days=200)).strftime("%Y%m%d"),
                                        now().strftime("%Y%m%d"))
-                import sj2 as SJ
-                lines = [(v, n) for v, n in SJ.levels_for(d)["lines"]]
+                ch = D.channel_lines(D.daily_long(client, lead["code"], d), D.weekly_hist(client, lead["code"]),
+                                     D.monthly_hist(client, lead["code"]))
+                lines = ch["lines"]          # 마스 상승채널 선 or SJ2 실선만 (중앙 점선 제외)
             except Exception:
                 pass
             pc = lead["price"] / (1 + lead["chg"] / 100) if lead.get("price") else None
@@ -543,30 +544,24 @@ def main():
             log("미국장 요약 실패", e)
             us_hot, us_line = set(), ""
         dt = D.build_picks(client, hist, stocks, themes, us_hot, dtr, multi=multi)
-        # 스윙 후보: 일봉 상승추세 + 박스 돌파/재테스트
-        cap = rules.get("max_price", 0) or 0
-        sw = []
-        for code, r in BX.scan(hist):
-            if cap and r["close"] > cap:
-                continue
-            if D.trend_daily(hist[code])[1]:
-                sw.append({"code": code, "name": stocks.loc[code, "name"] if code in stocks.index else code,
-                           **{k: r[k] for k in ("status", "W", "top", "stop", "target", "chase", "vol_x", "close")}})
-        sw.sort(key=lambda x: ({"retest": 0, "today": 1, "hold": 2}[x["status"]], -x["vol_x"]))
-        out = {"dt": dt, "swing": sw[:3], "us_line": us_line, "rules": dtr}
+        # 스윙 후보: 미장 스캔과 같은 채널 규칙 (2026-12-16) — 대금 상위·상승추세 + 박스 돌파 종목 중 채널선 지지 위치
+        try:
+            bx = [code for code, r in BX.scan(hist)]
+            sw = D.swing_channel(client, hist, stocks, extra=bx, rules=dtr)
+        except Exception as e:
+            log("스윙 채널 판정 실패", e)
+            sw = []
+        out = {"dt": dt, "swing": sw, "us_line": us_line, "rules": dtr}
         _save(picks_path, out)
         return out
 
     def swing_text(sw):
-        if not sw:
+        import daytrade as D
+        try:
+            return D.swing_text(sw, _load(APP_DIR / "rules.json", {}))
+        except Exception as e:   # 예전 형식(박스 돌파)으로 저장된 picks
+            log("스윙 표시 실패", e)
             return ""
-        import box as BX
-        L = ["", "📦 스윙 후보 (일봉 상승추세 + 박스권 돌파)"]
-        for x in sw:
-            ic, lab = BX.STATUS[x["status"]]
-            L.append(f"  {ic} {x['name']}({x['code']}) {x['close']:,.0f}원 · {lab} · 박스 {x['W']}일 상단 {x['top']:,.0f}"
-                     f" · 손절 {x['stop']:,.0f} · 목표 {x['target']:,.0f}")
-        return "\n".join(L)
 
     if slot == "0730":
         import daytrade as D

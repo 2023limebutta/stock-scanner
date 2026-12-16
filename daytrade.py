@@ -76,6 +76,34 @@ def weekly_hist(client, code: str, weeks: int = 200) -> pd.DataFrame:
     return w[~w.index.duplicated(keep="last")].sort_index()
 
 
+def monthly_hist(client, code: str) -> pd.DataFrame:
+    """월봉 약 8년(최대 100개) — 마스 피보 채널 기준봉."""
+    if not hasattr(client, "daily_chart"):
+        return pd.DataFrame()
+    t = date.today()
+    try:
+        return client.daily_chart(code, (t - timedelta(days=365 * 8)).strftime("%Y%m%d"), t.strftime("%Y%m%d"), "M")
+    except Exception:
+        return pd.DataFrame()
+
+
+KR_SJ: dict = {}   # 국장 SJ2 설정 = sj2.P 기본값 (SJ ±1%, 터치 ±2%, BOX 최소 15%)
+
+
+def channel_lines(df_long: pd.DataFrame, wk: pd.DataFrame | None, mo: pd.DataFrame | None) -> dict:
+    """미장 스캔과 같은 규칙 (2026-12-16):
+    마스 상승채널(완성 세트 + 종가가 0선 위) → 마스 선만 / 아니면 SJ2 기준선 채널 실선만 (중앙 점선은 지지로 안 씀)."""
+    import us_screen as US
+    rg = US.regime(df_long, wk if wk is not None and len(wk) >= 20 else None, mo if mo is not None and len(mo) else None, KR_SJ)
+    c = float(df_long["close"].iloc[-1])
+    hi5 = float(df_long["high"].tail(5).max())
+    ps = US.locate(c, rg, hi5) if rg["solid"] else {"st": "far", "why": "채널 없음"}
+    sup = max([x for x in rg["solid"] if x[1] <= c * 1.002], default=None, key=lambda x: x[1])
+    res = min([x for x in rg["solid"] + rg["mid"] if x[1] > c * 1.002], default=None, key=lambda x: x[1])
+    return {"rg": rg, "pos": ps, "sup": sup, "res": res, "close": c,
+            "lines": [(v, n) for n, v in rg["solid"]]}
+
+
 def daily_long(client, code: str, df: pd.DataFrame, bars: int = 360) -> pd.DataFrame:
     """SJ2 일봉 S/R 용 긴 일봉 (Pine: 분석 250봉 + SJ 짝 찾기 100봉). 100봉씩 거슬러 받아 df 와 합침."""
     if not hasattr(client, "daily_chart") or len(df) >= bars:
@@ -153,14 +181,22 @@ def inflow_themes(hist: dict, stocks: pd.DataFrame, themes: pd.DataFrame, us_hot
 
 
 def chart_check(df: pd.DataFrame, wk: pd.DataFrame | None, rules: dict | None = None,
-                df_long: pd.DataFrame | None = None) -> dict:
-    """일봉 추세 + SJ2 지지/저항 + 윗꼬리·상한가 경고 → 점수와 메모."""
+                df_long: pd.DataFrame | None = None, mo: pd.DataFrame | None = None) -> dict:
+    """일봉 추세 + 채널선(마스 상승채널 or SJ2 실선) 지지/저항 + 윗꼬리·상한가 경고 → 점수와 메모."""
     R = {**DT, **(rules or {})}
     tr_txt, tr_ok = trend_daily(df)
-    lv = sj2.levels_for(df_long if df_long is not None else df, wk)
-    c = lv["close"]
-    notes, pts = [tr_txt], (2 if tr_ok else 0)
-    sup, res = lv["sup"], lv["res"]
+    ch = channel_lines(df_long if df_long is not None else df, wk, mo)
+    c = ch["close"]
+    notes, pts = [tr_txt, ch["rg"]["mode"].split(" (")[0]], (2 if tr_ok else 0)
+    sup = (ch["sup"][1], ch["sup"][0]) if ch["sup"] else None
+    res = (ch["res"][1], ch["res"][0]) if ch["res"] else None
+    lv = {"lines": ch["lines"]}
+    if ch["pos"]["st"] == "mid":
+        notes.append("중앙 점선 위치 — 지지 약함")
+        pts -= 1
+    if ch["pos"].get("rej"):
+        notes.append(f"{ch['pos']['rej'][0]} 저항 맞고 밀림")
+        pts -= 1
     if res:
         room = (res[0] / c - 1) * 100
         if room < R["target"]:
@@ -188,7 +224,8 @@ def chart_check(df: pd.DataFrame, wk: pd.DataFrame | None, rules: dict | None = 
         pts -= 1
     if c / df["close"].iloc[-2] - 1 >= 0.29:
         notes.append("전일 상한가 — 시초 변동 큼")
-    return {"pts": pts, "trend": tr_ok, "notes": notes, "sup": sup, "res": res, "lines": lv["lines"], "close": c}
+    return {"pts": pts, "trend": tr_ok, "notes": notes, "sup": sup, "res": res, "lines": lv["lines"], "close": c,
+            "ch": ch}
 
 
 def jump_cands(hist, stocks, themes, rules=None) -> list[dict]:
@@ -230,7 +267,8 @@ def build_picks(client, hist, stocks, themes, us_hot=None, rules=None, weekly=Tr
             if cap and df["close"].iloc[-1] > cap:
                 continue
             wk = weekly_hist(client, m["code"]) if weekly else None
-            cc = chart_check(df, wk, R, daily_long(client, m["code"], df) if weekly else None)
+            cc = chart_check(df, wk, R, daily_long(client, m["code"], df) if weekly else None,
+                             monthly_hist(client, m["code"]) if weekly else None)
             role = "대장" if k == 0 else "2등"
             c = cc["close"]
             picks.append({
@@ -418,3 +456,71 @@ def backtest_minutes(m: pd.DataFrame, levels=None, rules=None) -> list[dict]:
         pos["ret"] = (pos["exit"] / pos["entry"] - 1) * 100
         out.append(pos)
     return out
+
+
+# ---------------------------------------------------------------- 스윙 (미장 스캔과 같은 채널 규칙)
+SW = {"n_cand": 40, "min_value_eok": 30, "max_loss_krw": 50000, "unit_krw": 2_000_000}
+
+
+def swing_channel(client, hist: dict, stocks: pd.DataFrame, extra: list | None = None, rules=None) -> list[dict]:
+    """후보(대금 상위 + 일봉 상승추세 + extra) → 채널선 위치로 🟢 지금 / ⏳ 대기. 손절 = 실선 −2%, 목표 = 바로 위 선(최대 +15%)."""
+    import us_screen as US
+    R = {**DT, **(rules or {})}
+    rows = []
+    for code, df in hist.items():
+        if len(df) < 60 or (R["max_mcap_eok"] and stocks["시가총액"].get(code, 0) > R["max_mcap_eok"] * 4):
+            continue
+        v20 = df["value"].tail(20).mean() / 1e8
+        if v20 >= SW["min_value_eok"] and trend_daily(df)[1]:
+            rows.append((v20, code))
+    cands = [c for _, c in sorted(rows, reverse=True)[: SW["n_cand"]]]
+    cands += [c for c in (extra or []) if c in hist and c not in cands]
+    out = []
+    for code in cands:
+        df = hist[code]
+        try:
+            dl = daily_long(client, code, df)
+            ch = channel_lines(dl, weekly_hist(client, code), monthly_hist(client, code))
+        except Exception:
+            continue
+        ps = ch["pos"]
+        if ps["st"] not in ("now", "wait"):
+            continue
+        e, line = ps["entry"], ps["line"]
+        stop = fit(max(line[1] * (1 - US.LV["stop_below"] / 100), e * 0.92))
+        cap = e * (1 + US.LV["tgt_cap"] / 100)
+        tgt = fit(min(ps["res1"][1], cap) if ps["res1"] else min(e + 2 * (e - stop), cap), up=True)
+        if e - stop <= 0 or (tgt - e) / (e - stop) < US.LV["rr_min"]:
+            continue
+        out.append({"code": code, "name": stocks.loc[code, "name"] if code in stocks.index else code,
+                    "kind": ps["st"], "close": ch["close"], "entry": fit(e), "stop": stop, "target": tgt,
+                    "line": line, "res1": ps["res1"], "rej": ps.get("rej"), "mode": ch["rg"]["mode"].split(" (")[0],
+                    "value": df["value"].tail(20).mean() / 1e8})
+    out.sort(key=lambda x: (x["kind"] != "now", -x["value"]))
+    return out[:6]
+
+
+def swing_text(sw: list, cfg=None) -> str:
+    if not sw:
+        return ""
+    import card as K
+    L = ["", "📦 스윙 후보 (채널선 기준 · 마스 상승채널 or SJ2 실선)", ""]
+    for i, x in enumerate(sw, 1):
+        if x["kind"] == "now":
+            head = f"🟢 {x['name']} {x['close']:,.0f}"
+            buy = f"{x['entry']:,.0f} 근처 (오늘) · 시가 +3% 넘으면 패스"
+        else:
+            head = f"⏳ {x['name']} 지금 {x['close']:,.0f} → {x['entry']:,.0f}까지 대기" + (
+                f" (↓ {x['rej'][0]} 저항 맞고 밀림)" if x.get("rej") else "")
+            buy = f"{x['entry']:,.0f}원 지정가 ({x['line'][0]})"
+        try:
+            import sizing as SZ
+            pl = SZ.make_plan(x["entry"], x["stop"], target=x["target"], rules=cfg)
+            money = f"{pl['qty']:,}주 · 손절 시 −{pl['max_loss_krw']:,.0f}원 · 손익비 {pl['rr_net']:.1f}" if "risk" in pl else ""
+        except Exception:
+            money = ""
+        L += K.card(head, buy, x["stop"], x["target"], x["entry"], False, money=money,
+                    stop_note=f"{x['line'][0]} −2%", tgt_note=x["res1"][0] if x["res1"] else "",
+                    why=f"{x['mode']} · {x['line'][0]} {x['line'][1]:,.0f}")
+        L.append("")
+    return "\n".join(L)
