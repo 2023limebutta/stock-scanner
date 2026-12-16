@@ -354,7 +354,7 @@ def scan_lines(scan: dict | None, quotes: dict) -> list[str]:
     """22:00 미장 스캔 종목: 지금 가격이 매물대 구간 안/위/아래, 가장 가까운 피보 레벨·SJ2 까지 거리."""
     if not scan or not scan.get("picks"):
         return []
-    L = ["", f"🔎 미장 스캔 종목 ({scan['day'][5:]} 기준 {len(scan['picks'])}개 · 매물대·피보 위치)"]
+    L = ["", f"🔎 미장 스캔 종목 ({scan['day'][5:]} 기준 {len(scan['picks'])}개 · 채널선 기준)"]
     rows = []
     for pk in scan["picks"]:
         x = quotes.get(pk["symbol"])
@@ -372,7 +372,11 @@ def scan_lines(scan: dict | None, quotes: dict) -> list[str]:
         fib_s = f"피보 {near[0]:g}(${near[1]:,.2f})까지 {(near[1] / p - 1) * 100:+.1f}%" if near else ""
         sr = " / ".join(s_ for s_ in (pk.get("sup") and f"지지 {(pk['sup'] / p - 1) * 100:+.1f}%",
                                       pk.get("res") and f"저항 {(pk['res'] / p - 1) * 100:+.1f}%") if s_)
-        if pk.get("stop") and pk.get("target"):
+        if pk.get("kind") == "wait" and pk.get("entry") and p <= pk["stop"]:
+            where = "✖ 대기 취소(손절가 아래로 내려감) "
+        elif pk.get("kind") == "wait" and pk.get("entry"):
+            where = ("🎯 대기가 도달(지정가 구간) " if p <= pk["entry"] * 1.005 else f"⏳ 대기가 ${pk['entry']:,.2f}까지 {(pk['entry'] / p - 1) * 100:+.1f}% · ")
+        elif pk.get("stop") and pk.get("target"):
             if p <= pk["stop"]:
                 where = "🛑 손절가 아래 " + where
             elif p >= pk["target"]:
@@ -380,7 +384,7 @@ def scan_lines(scan: dict | None, quotes: dict) -> list[str]:
             elif pk.get("half") and p >= pk["half"]:
                 where = "½ 절반 익절가 도달 " + where
             sr = f"손절까지 {(pk['stop'] / p - 1) * 100:+.1f}% · 목표까지 {(pk['target'] / p - 1) * 100:+.1f}%"
-        bad = where.startswith(("⚠", "🛑", "✅", "½"))
+        bad = where.startswith(("⚠", "🛑", "✅", "½", "🎯"))
         rows.append((bad, -x["rate"], f"{'· ' if not bad else ''}{pk['symbol']} ${p:,.2f} 오늘 {x['rate']:+.1f}% · "
                      + " · ".join(t for t in (where, fib_s, sr) if t)))
     rows.sort(key=lambda z: (not z[0], z[1]))

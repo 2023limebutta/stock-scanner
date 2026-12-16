@@ -463,6 +463,14 @@ def main():
     if slot_key in day["slots"] and not force_run:
         log("이미 보냄 — 중복 실행 건너뜀")
         return
+    if slot.lower().startswith("check"):  # 예: slot = "check CPRT" → 마스·SJ2 레벨을 텔레그램으로 (TradingView 대조용)
+        import us_screen as USC
+        for sym in slot.split()[1:]:
+            try:
+                telegram.send(tg_token, tg_chat, USC.check_text(client, sym.upper()))
+            except Exception as e:
+                telegram.send(tg_token, tg_chat, f"🔎 {sym} 레벨 계산 실패: {e}")
+        return
     if slot == "us_screen":  # 🇺🇸 미장 매물대·눌림 스캔 (밤 10시경)
         import us_screen as USC
         cfg_us = _load(APP_DIR / "rules.json", {}).get("us_screen", {})

@@ -165,9 +165,15 @@ def find_sets(df: pd.DataFrame, p: dict | None = None, anchor: pd.DataFrame | No
     return {"anchor": a, "sets": out, "piv_l": used[0], "drop": used[1], "relax": used[2]}
 
 
+X_UNIT = "W"   # 사용자는 '주봉' 차트에 그림 → 기울기를 주봉 봉 번호로 (2026-12-16 AVGO 확인). "D" = 평일 수
+
+
 def _x(d) -> int:
-    """거래일(평일) 번호 — Pine 의 차트 봉 번호 대신."""
-    return int(np.busday_count(np.datetime64("2000-01-03"), np.datetime64(pd.Timestamp(d).date())))
+    """Pine 의 차트 봉 번호 대신: 주봉이면 그 주(월요일) 번호, 일봉이면 평일 수."""
+    t = pd.Timestamp(d).normalize()
+    if X_UNIT == "W":
+        return int((t - pd.Timedelta(days=t.weekday()) - pd.Timestamp("2000-01-03")).days // 7)
+    return int(np.busday_count(np.datetime64("2000-01-03"), np.datetime64(t.date())))
 
 
 def channel(st: dict, at=None, p: dict | None = None, close: float | None = None) -> dict | None:

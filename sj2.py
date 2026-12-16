@@ -23,7 +23,7 @@ P = {
     "half_pct": 50.0, "use_rec": True, "use_vol": True,
     "brk_pen": 0.7, "flip_b": 1.0, "min_each": 1,
     "main_range": 200, "cand_range": 100, "near_pct": 20.0,
-    "min_box": 15.0, "max_box": 80.0, "ext_n": 3,
+    "min_box": 15.0, "max_box": 80.0, "ext_n": 3, "log_ch": False,
     "sr_range": 250, "sr_k": 4, "sr_sep": 3.0,
 }
 
@@ -94,7 +94,7 @@ def score(df_arr, Lv: float, i0: int, i1: int, avg_v: float, p: dict, touch_pct:
 
 
 def baselines(wk: pd.DataFrame, ref: float, p: dict | None = None) -> dict:
-    """주봉 기준선1·2 + 로그 채널."""
+    """주봉 기준선1·2 + 채널(기본: 같은 금액 간격, log_ch=True면 같은 비율)."""
     p = {**P, **(p or {})}
     wk_full = wk
     wk = wk.tail(p["main_range"])
@@ -148,14 +148,25 @@ def baselines(wk: pd.DataFrame, ref: float, p: dict | None = None) -> dict:
         return out
     out["b2"] = (float(b2), b2c)
     top, bot = max(b1, b2), min(b1, b2)
-    r = top / bot
-    mid = math.sqrt(top * bot)
+    if p.get("log_ch"):                 # (옛 방식) 같은 비율로 복제
+        r = top / bot
+        mid = math.sqrt(top * bot)
+        ch = [("기준선", top), ("중앙", mid), ("기준선", bot)]
+        for k in range(1, p["ext_n"] + 1):
+            up, dn = top * r ** k, bot / r ** k
+            ch += [(f"+{k}", up), (f"+{k} 중앙", up / math.sqrt(r)), (f"-{k}", dn), (f"-{k} 중앙", dn * math.sqrt(r))]
+    else:                               # TradingView SJ2 화면과 같게: 같은 '금액' 간격 (2026-12-16 CPRT 25.84·13.01·0.18 대조)
+        w = top - bot
+        mid = (top + bot) / 2
+        ch = [("기준선", top), ("중앙", mid), ("기준선", bot)]
+        for k in range(1, p["ext_n"] + 1):
+            up, dn = top + k * w, bot - k * w
+            ch += [(f"+{k}", up), (f"+{k} 중앙", up - w / 2)]
+            if dn > 0:
+                ch.append((f"-{k}", dn))
+            if dn + w / 2 > 0:
+                ch.append((f"-{k} 중앙", dn + w / 2))
     out["mid"] = mid
-    ch = [("기준선", top), ("중앙", mid), ("기준선", bot)]
-    for k in range(1, p["ext_n"] + 1):
-        up = top * r ** k
-        dn = bot / r ** k
-        ch += [(f"+{k}", up), (f"+{k} 중앙", up / math.sqrt(r)), (f"-{k}", dn), (f"-{k} 중앙", dn * math.sqrt(r))]
     out["channel"] = sorted(ch, key=lambda x: x[1])
     return out
 
