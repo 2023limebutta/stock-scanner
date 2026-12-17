@@ -46,6 +46,8 @@ BAD_NAME = re.compile(r"Warrant|\bRights?\b|\bUnits?\b|Preferred|Pfd|Depositary 
                       r"\bNotes?\b|Debenture|Subordinated|Acquisition Corp|\bSPAC\b|Trust Preferred", re.I)
 
 PLAN_CFG: dict = {}
+MARKET: dict = {}
+import guard as G
 C = {"min_price": 5.0, "min_value": 20_000_000.0, "band": 2.5, "min_pts": 3, "peak_ratio": 0.5,
      "piv": 5, "fib_lo": 0.5, "fib_hi": 0.786, "vol3": 0.7, "hold": 0.5, "max_pull": 3, "vol_big": 1.2, "bear20": 13, "big_x": 1.5,
      "top": 30}
@@ -411,7 +413,8 @@ def text(rows, n_univ, n_data, how, session) -> str:
     now_ = [x for x in rows if x[3]["pos"]["st"] == "now"]
     wait = [x for x in rows if x[3]["pos"]["st"] == "wait"]
     L = [f"🇺🇸 미장 스캔 · {session:%m/%d} 마감",
-         f"{n_univ:,}종목 → 🟢 지금 {len(now_)} · ⏳ 대기 {len(wait)}", ""]
+         f"{n_univ:,}종목 → 🟢 지금 {len(now_)} · ⏳ 대기 {len(wait)}"]
+    L += [x for x in (MARKET.get("txt"), MARKET.get("streak")) if x] + [""]
     if not now_ and not wait:
         return "\n".join(L + ["오늘은 채널선에 닿은 종목 없음"])
 
@@ -430,7 +433,7 @@ def text(rows, n_univ, n_data, how, session) -> str:
         money = f"{pl['qty']}주 · 손절 시 −${pl['max_loss']:,.0f} · 손익비 {pl['rr_net']:.1f}"
         capped = ps["res1"] is None or pl["target"] < ps["res1"][1] - 1e-9
         tn = (f"+{LV['tgt_cap']:g}% 상한" if capped else ps["res1"][0]) + (f" · 2차 ${pl['target2']:,.2f}" if pl["target2"] else "")
-        return K.card(head + (" 📈" if tf["up"] else ""), buy, pl["stop"], pl["target"], e, True, money=money,
+        return K.card(head + (" 🏆주도" if r.get("leader") else "") + (" 📈" if tf["up"] else ""), buy, pl["stop"], pl["target"], e, True, money=money,
                       stop_note=f"{ln[0]} −{LV['stop_below']:g}%", tgt_note=tn,
                       why=f"{r['regime']} · {ln[0]} {ln[1]:,.2f} · {r['pattern']}")
 
@@ -445,7 +448,8 @@ def text(rows, n_univ, n_data, how, session) -> str:
     L += ["📋 공통 규칙",
           "· 손절은 종가 기준 → 다음 시가 매도",
           "· 목표 절반 지점에서 절반 익절 → 남은 물량 손절 = 진입가",
-          f"· {pc['hold_days']}거래일 지나면 정리 · 📈 = 상승추세",
+          f"· {G.EXIT_RULE}",
+          "· 200일선 아래 종목은 안 삼 · 🏆 = 1·3·6개월 상승률 상위 2% · 📈 = 상승추세",
           "· 마스 상승채널이면 마스 선, 아니면 SJ2 실선만 씀 (중앙 점선 제외)",
           "※ 규칙 기반 · 투자 권유 아님"]
     return "\n".join(L)
@@ -494,7 +498,7 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
         except Exception:
             return r, None
 
-    rows, n_data, session, reasons = [], 0, None, {}
+    rows, n_data, session, reasons, rets = [], 0, None, {}, {}
     with ThreadPoolExecutor(6) as ex:
         for k, (r, d) in enumerate(ex.map(one, u.itertuples()), 1):
             if k % 500 == 0:
@@ -503,8 +507,11 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
                 continue
             n_data += 1
             session = max(session, d.index[-1]) if session is not None else d.index[-1]
+            if len(d) >= 22:
+                rets[r.symbol] = G.returns(d)
             res = screen_one(d, how)
             if res and res.get("ok"):
+                res["ma200"] = float(d["close"].rolling(200).mean().iloc[-1]) if len(d) >= 200 else None
                 rows.append((r.symbol, r.name, r.sector, res))
             elif res:
                 key = re.sub(r"^\d\d/\d\d ", "", re.sub(r"[\d.]+", "N", res["reason"]))
@@ -527,6 +534,24 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
             log("채널 계산 실패", sym, e)
             return row, None
 
+    # 『시장의 마법사들』 원칙: 시장 필터 · 주도주 · 200일선 · 연속 손실 (guard.py)
+    lead = G.leaders(rets)
+    try:
+        mk = G.market_mode(complete_only(bars(client, "QQQ", "NAS", 60, demo)), "나스닥(QQQ)")
+    except Exception as e:
+        log("시장 필터 실패", e)
+        mk = {"bear": False, "txt": ""}
+    book = []
+    try:
+        import json
+        bp = data_dir / "us_ledger.json"
+        book = json.loads(bp.read_text(encoding="utf-8")) if bp.exists() else []
+    except Exception:
+        pass
+    sk_ = G.streak([b.get("status") for b in book if b.get("status") not in (None, "open")])
+    if sk_["mult"] < 1:
+        PLAN_CFG["max_loss_usd"] = PLAN_CFG.get("max_loss_usd", PLAN["max_loss_usd"]) * sk_["mult"]
+    MARKET.update(mk, streak=sk_["txt"])
     kept = []
     with ThreadPoolExecutor(4) as ex:
         for (sym, name, sec, r), rg in ex.map(chan, rows):
@@ -534,7 +559,14 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
                 reasons["채널 계산 불가"] = reasons.get("채널 계산 불가", 0) + 1
                 continue
             ps = locate(r["close"], rg, r.get("hi5"))
-            r.update(pos=ps, regime=rg["mode"].split(" (")[0], regime_full=rg["mode"])
+            r.update(pos=ps, regime=rg["mode"].split(" (")[0], regime_full=rg["mode"], leader=sym in lead)
+            m2 = r.get("ma200")
+            if ps["st"] in ("now", "wait") and m2 and (r["close"] < m2 or ps["entry"] < m2):
+                reasons["200일선 아래"] = reasons.get("200일선 아래", 0) + 1
+                continue
+            if ps["st"] == "now" and mk["bear"]:
+                reasons["하락장 모드(지금 매수 보류)"] = reasons.get("하락장 모드(지금 매수 보류)", 0) + 1
+                continue
             if ps["st"] not in ("now", "wait"):
                 key = "중앙 점선에 붙음" if ps["st"] == "mid" else "지지 실선에서 멂(+10%↑)" if "+" in ps["why"] else ps["why"]
                 reasons[key] = reasons.get(key, 0) + 1
@@ -544,6 +576,7 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
                 reasons["위 저항까지 공간 부족(손익비<1.5)"] = reasons.get("위 저항까지 공간 부족(손익비<1.5)", 0) + 1
                 continue
             kept.append((sym, name, sec, r))
+    kept.sort(key=lambda x: (not x[3]["leader"], -x[3]["v5"]))
     rows = kept
     log(f"통과 {len(rows)} · 탈락 사유 상위 {sorted(reasons.items(), key=lambda x: -x[1])[:8]}")
     txt = text(rows, len(u), n_data, how, session or pd.Timestamp.today())

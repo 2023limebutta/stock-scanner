@@ -75,7 +75,7 @@ def board(rank: pd.DataFrame, themes: pd.DataFrame, top: int = 8, hm: str | None
     r["rv"] = (r["value"] / (avg * frac)).where(avg > 0)
     rvf = r["rv"].fillna(1.0).clip(0.2, 30)
     r["power"] = r["chg"].clip(lower=0, upper=R["chase_max"]) * (1 + rvf.apply(math.log2).clip(lower=0))
-    # 대장 후보는 시총 상한 안 소형주만 (테마 점수 계산엔 전부 씀) — 2026-12-16
+    # 2·3등 후보는 시총 상한 안 소형주만 (대장 1등은 시총 무관 — 2026-12-17)
     r["big"] = r["code"].map(mcap).fillna(0) > R["max_mcap_eok"] if (mcap and R["max_mcap_eok"]) else False
     r["overlap"] = [[] for _ in range(len(r))]
     out = []
@@ -85,13 +85,11 @@ def board(rank: pd.DataFrame, themes: pd.DataFrame, top: int = 8, hm: str | None
             continue
         rv_med = float(up["rv"].median()) if up["rv"].notna().any() else 1.0
         score = len(up) * 2 + math.log2(min(max(rv_med, 0.5), 30)) * 2 + up["chg"].clip(upper=20).mean() * 0.2
-        ok = g[(g["chg"] >= R["min_up"]) & (g["chg"] <= R["chase_max"]) & ~g["big"]]
-        rows = pd.concat([ok.sort_values("power", ascending=False),
-                          g.drop(ok.index).sort_values("chg", ascending=False)])
+        recs = g.to_dict("records")
+        rows = order_rows(recs, R)
         out.append({"theme": t, "score": score, "n": len(g), "n_up": len(up), "avg": g["chg"].median(),
                     "rv": rv_med, "value": g["value"].sum() / 1e8,
-                    "leader": ok.sort_values("power", ascending=False).iloc[0]["code"] if len(ok) else None,
-                    "rows": rows.to_dict("records")})
+                    "leader": rows[0]["code"] if rows and _ok(rows[0], R) else None, "rows": rows})
     out.sort(key=lambda x: -x["score"])
     if multi:   # 상위 5 테마 중 2개 이상에 걸친 종목 → 대장 점수 가점 (보안+AI 등)
         hot = {b["theme"] for b in out[:5]}
@@ -99,14 +97,30 @@ def board(rank: pd.DataFrame, themes: pd.DataFrame, top: int = 8, hm: str | None
             for x in b["rows"]:
                 x["overlap"] = sorted(multi.get(x["code"], set()) & hot)
                 x["power"] = x.get("power", 0) * (1 + R["overlap_bonus"] * max(len(x["overlap"]) - 1, 0))
-            okr = [x for x in b["rows"] if R["min_up"] <= x["chg"] <= R["chase_max"] and not x.get("big")]
-            if okr:
-                okr.sort(key=lambda x: -x["power"])
-                b["leader"] = okr[0]["code"]
-                b["rows"] = okr + [x for x in b["rows"] if x not in okr]
+            b["rows"] = order_rows(b["rows"], R)
+            b["leader"] = b["rows"][0]["code"] if b["rows"] and _ok(b["rows"][0], R) else None
     for i, b in enumerate(out, 1):
         b["rank"] = i
     return out[:top]
+
+
+def _ok(x, R) -> bool:
+    return R["min_up"] <= x["chg"] <= R["chase_max"]
+
+
+def order_rows(recs: list, R: dict) -> list:
+    """대장(1등) = 상승률×대금배수 1등 — 시총 커도 대금이 평소 3배↑면 허용 (2026-12-17: 안랩 같은 상징주)
+    2·3등 = 시총 상한 안 소형주만 · 나머지는 뒤로."""
+    ok = sorted([x for x in recs if _ok(x, R)], key=lambda x: -x.get("power", 0))
+    if not ok:
+        return sorted(recs, key=lambda x: -x["chg"])
+    # 시총 큰 종목은 대금이 평소 3배↑로 터졌을 때만 대장 (삼성전자처럼 늘 대금 많은 대형주 방지)
+    lead = next((x for x in ok if not x.get("big") or (x.get("rv") or 0) >= R.get("big_rv", 3.0)), None)
+    if lead is None:
+        return sorted(recs, key=lambda x: -x["chg"])
+    small = [x for x in ok[1:] if not x.get("big")]
+    rest = [x for x in recs if x is not lead and x not in small]
+    return [lead] + small + sorted(rest, key=lambda x: -x["chg"])
 
 
 def rv_txt(rv) -> str:

@@ -57,6 +57,20 @@ def pick_slot():
     return "flow"
 
 
+def rules_cfg(data_dir=None) -> dict:
+    """rules.json + 연속 손실이면 1회 최대 손실 절반 (guard.py, 장부 ledger.json 최근 10건)."""
+    import guard as G
+    import sizing as SZ
+    cfg = _load(APP_DIR / "rules.json", {})
+    book = _load((data_dir or APP_DIR / "data") / "ledger.json", [])
+    sk = G.streak([b.get("own_result") for b in book if b.get("own_result") not in (None, "", "보유", "컷 없음")])
+    if sk["mult"] < 1:
+        cfg = dict(cfg)
+        cfg["sizing"] = {**(cfg.get("sizing") or {}), "max_loss": SZ.cfg_of(cfg)["max_loss"] * sk["mult"]}
+    cfg["_streak"] = sk["txt"]
+    return cfg
+
+
 def _money(entry, stop, target, cfg):
     """💰 줄 내용: 수량 · 손절 시 손실 · 손익비 (sizing.py). 실패하면 빈 값."""
     try:
@@ -86,7 +100,7 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
     import ledger as LG
     import orders as O
     R = {**D.DT, **(saved.get("rules") or {})}
-    cfg = _load(APP_DIR / "rules.json", {})
+    cfg = rules_cfg(data_dir)
     LG.LG.update(cfg.get("ledger", {}))
     end = os.environ.get("LIVE_END") or R.get("live_end", "1450")
     picks = saved["dt"]["picks"]
@@ -132,6 +146,89 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
     hot = {"themes": None, "prev": {}}           # 지금 상위 테마(신규 진입 허용) · 직전 순위
     parked: dict = {}                            # 감시에서 빠진 종목 상태 (다시 들어와도 진입 횟수·손절 이력 유지, 장부에도 기록)
 
+    ep_seen: dict = {}       # 🚀 장기 저항 돌파: 종목 → 월봉 장기 고점 (하루 1번만 조회)
+
+    def ep_check(rk):
+        """🚀 에피소딕 피벗: +8%↑ & 대금 평소 5배↑ 종목이 5~10년 월봉 최고가를 넘으면 알림.
+        매수 = 첫 5분봉(09:00~09:04) 고가 돌파 · 손절 = 당일 저가 (책: 『시장의 마법사들』)."""
+        import live_theme as LT
+        if rk is None or rk.empty:
+            return
+        pv = themes_now[1]["전일거래대금(억)"].to_dict() if themes_now and "전일거래대금(억)" in themes_now[1].columns else {}
+        frac = LT.session_frac(hm())
+        for x in rk.to_dict("records"):
+            code = x["code"]
+            if code in ep_seen or x["chg"] < 8 or x["chg"] >= 29:
+                continue
+            avg = x.get("avg_value") or (pv.get(code, 0) * 1e8)
+            if not avg or x["value"] / (avg * frac) < 5:
+                continue
+            try:
+                mo = D.monthly_hist(client, code)
+                old = mo.iloc[:-1]                         # 이번 달 제외
+                if len(old) < 36:
+                    ep_seen[code] = None
+                    continue
+                hi = float(old["high"].max())
+                hi_at = old["high"].idxmax()
+                ep_seen[code] = hi
+                if x["price"] <= hi or (now().date() - hi_at.date()).days < 365:
+                    continue
+                m = client.minute_today(code)
+                o5 = m[m.index.strftime("%H%M") < "0905"]
+                orb = float(o5["high"].max()) if len(o5) else None
+                lo = float(m["low"].min()) if len(m) else None
+                L = [f"🚀 {now():%H:%M} 장기 저항 돌파 · {x['name']} {x['price']:,.0f} ({x['chg']:+.1f}%)",
+                     f"{hi_at:%Y-%m} 월봉 최고가 {hi:,.0f} 돌파 · 대금 평소 {x['value'] / (avg * frac):.0f}배"]
+                if orb and lo:
+                    far = (x["price"] / orb - 1) * 100
+                    L += [f"🟢 매수  첫 5분봉 고가 {orb:,.0f} 돌파 시" + (f" (지금 {far:+.1f}% 위 · 추격 말고 {orb:,.0f} 근처 눌림 대기)" if far > 3 else ""),
+                          f"🛑 손절  당일 저가 {lo:,.0f} ({(lo / orb - 1) * 100:+.1f}%)"]
+                L.append("📌 호재 확인 필수 (뉴스·공시) · 책의 '터진 첫날' 자리")
+                telegram.send(tok, chat, "\n".join(L))
+            except Exception as e:
+                log("장기 돌파 확인 실패", code, e)
+                ep_seen[code] = None
+
+    mem_cache: dict = {}     # 테마 종목 목록용 채널선 (종목당 하루 1번 계산)
+
+    def member_lines(b, k=6):
+        """🔁 테마 알림에 붙일 종목 목록 — 종목당 한 줄: 가격·등락 · 자리 · 다음 저항까지 %."""
+        out = []
+        for i, x in enumerate(b["rows"][:k], 1):
+            code, px = x["code"], float(x.get("price") or 0)
+            tag, res_txt = "", ""
+            try:
+                if code not in mem_cache:
+                    d = client.daily_chart(code, (now() - timedelta(days=200)).strftime("%Y%m%d"), now().strftime("%Y%m%d"))
+                    dl = D.daily_long(client, code, d)
+                    mem_cache[code] = (D.channel_lines(dl, D.weekly_hist(client, code), D.monthly_hist(client, code)), dl)
+                ch, dl = mem_cache[code]
+                rg = ch["rg"]
+                hist_hi = float(dl["high"].iloc[:-1].max()) if len(dl) > 1 else 0
+                ep = ep_seen.get(code)
+                if ep and px > ep:
+                    tag = "🚀장기 돌파"
+                elif px and hist_hi and px >= hist_hi:
+                    tag = "신고가"
+                elif D.consolidation({code: dl}, themes_now[1]):
+                    tag = "😴횡보"
+                else:
+                    import us_screen as US
+                    ps = US.locate(px, rg, float(dl["high"].tail(5).max())) if rg["solid"] and px else {"st": "far"}
+                    tag = {"now": f"{ps['line'][0]} 지지" if ps.get("line") else "지지",
+                           "wait": f"{ps['line'][0]}까지 대기" if ps.get("line") else "대기",
+                           "mid": "중앙선(지지 약함)"}.get(ps["st"], "")
+                    if ps.get("rej"):
+                        tag = f"{ps['rej'][0]} 저항 맞고 밀림"
+                ups = sorted(v for _, v in rg["solid"] + rg["mid"] if px and v > px * 1.002)
+                res_txt = f"다음 저항 {(ups[0] / px - 1) * 100:+.0f}%" if ups else "저항 없음"
+            except Exception as e:
+                log("테마 종목 판정 실패", code, e)
+            ld = " 👑" if code == b.get("leader") else ""
+            out.append(f"{i}. {x['name']}{ld} {px:,.0f} {x['chg']:+.1f}%" + "".join(f" · {t}" for t in (tag, res_txt) if t))
+        return out
+
     def relive():
         """10분마다: 평소 대비 대금이 몰리며 오르는 테마 순위 → 1~3위 대장을 감시에 추가.
         아침 테마 우선 없음(2026-12-15). 직전보다 순위가 확 오른 테마는 🔁 순환 알림."""
@@ -150,6 +247,23 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
         brd = LT.board(rk, themes_now[0], top=8, hm=hm(), prev_value=pv, mcap=mc_, multi=themes_now[2],
                        rules={"chase_max": R.get("chase_max", 15.0), "max_mcap_eok": R.get("max_mcap_eok", 5000),
                               "overlap_bonus": R.get("overlap_bonus", 0.3)})
+        # 외인·기관 장중 추정 순매수 가점 (테마 1~3위의 1~3등만 조회 · 2026-12-17)
+        for b in brd[:3]:
+            cands = [x for x in b["rows"] if LT._ok(x, LT.LB)][:3]
+            for x in cands:
+                try:
+                    import kis_client as KC
+                    iv = KC.investor_estimate(client, x["code"])
+                    net = (iv.get("frgn", 0) or 0) + (iv.get("orgn", 0) or 0)
+                    x["inst"] = net
+                    if net > 0:
+                        x["power"] = x.get("power", 0) * 1.15
+                except Exception:
+                    pass
+            b["rows"] = LT.order_rows(b["rows"], {**LT.LB, "chase_max": R.get("chase_max", 15.0)})
+            if b["rows"] and LT._ok(b["rows"][0], LT.LB):
+                b["leader"] = b["rows"][0]["code"]
+        ep_check(rk)
         prev = hot["prev"]
         hot["themes"] = {b["theme"] for b in brd[:5]}
         # 🔁 순환: 직전 10분엔 5위 밖이었는데 지금 3위 안
@@ -162,7 +276,8 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                         f"🔁 {now():%H:%M} 돈 들어오는 테마",
                         f"<{b['theme']}> {'새로 등장' if was is None else f'{was}위'} → {b['rank']}위",
                         f"대장 {lead['name']} {lead['chg']:+.1f}% · {LT.rv_txt(lead.get('rv')) or '대금 ' + format(lead['value'] / 1e8, ',.0f') + '억'}",
-                        f"동반 상승 {b['n_up']}종목 · 테마 대금 {LT.rv_txt(b['rv'])}"]))
+                        f"동반 상승 {b['n_up']}종목 · 테마 대금 {LT.rv_txt(b['rv'])}", ""] + member_lines(b)
+                        + ["※ 목록은 자리 확인용 · 매수는 🟡·🟢 알림 때"]))
         hot["prev"] = {b["theme"]: b["rank"] for b in brd}
         for b in brd[:3]:
             if not b["leader"]:
@@ -189,6 +304,10 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                 ch = D.channel_lines(D.daily_long(client, lead["code"], d), D.weekly_hist(client, lead["code"]),
                                      D.monthly_hist(client, lead["code"]))
                 lines = ch["lines"]          # 마스 상승채널 선 or SJ2 실선만 (중앙 점선 제외)
+                y = d[d.index.date < now().date()]
+                if len(y):                   # 전날 고가·저가·종가 수평선 (2026-12-17)
+                    lines = lines + [(float(y["high"].iloc[-1]), "전일 고가"), (float(y["low"].iloc[-1]), "전일 저가"),
+                                     (float(y["close"].iloc[-1]), "전일 종가")]
             except Exception:
                 pass
             pc = lead["price"] / (1 + lead["chg"] / 100) if lead.get("price") else None
@@ -287,7 +406,7 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                     elif m.index[-1] > pd_["until"] or (newb["low"] <= pd_["plan"]["stop"]).any():
                         s["pend"] = None             # 안 넘었거나 손절가부터 깼으면 조용히 취소
                 continue
-            lv = [x for x, _ in p.get("lines", [])]
+            lv = [x for x, _ in p.get("lines", [])] + [float(m["open"].iloc[0])]   # + 오늘 시가
             sm = D.minute_state(m, lv, R)
             if sm.get("ok") and sm.get("sig"):
                 plan = D.plan_from_signal(sm, R)
@@ -543,22 +662,37 @@ def main():
         except Exception as e:
             log("미국장 요약 실패", e)
             us_hot, us_line = set(), ""
+        import guard as G
+        lead = G.leaders({c: G.returns(d) for c, d in hist.items() if len(d) >= 22})
+        try:   # 시장 필터: 코스닥150 ETF(229200) 일봉 10일선 vs 20일선
+            idx = client.daily_chart("229200", (now() - timedelta(days=60)).strftime("%Y%m%d"), now().strftime("%Y%m%d"))
+            mk = G.market_mode(idx, "코스닥150")
+        except Exception as e:
+            log("시장 필터 실패", e)
+            mk = {"bear": False, "txt": ""}
         dt = D.build_picks(client, hist, stocks, themes, us_hot, dtr, multi=multi)
+        for p in dt["picks"]:
+            p["leader"] = p["code"] in lead
         # 스윙 후보: 미장 스캔과 같은 채널 규칙 (2026-12-16) — 대금 상위·상승추세 + 박스 돌파 종목 중 채널선 지지 위치
         try:
             bx = [code for code, r in BX.scan(hist)]
-            sw = D.swing_channel(client, hist, stocks, extra=bx, rules=dtr)
+            sw = D.swing_channel(client, hist, stocks, extra=bx, rules=dtr, leaders=lead, bear=mk["bear"])
         except Exception as e:
             log("스윙 채널 판정 실패", e)
             sw = []
-        out = {"dt": dt, "swing": sw, "us_line": us_line, "rules": dtr}
+        try:
+            cs = D.consolidation(hist, stocks, dtr, leaders=lead)
+        except Exception as e:
+            log("급등 후 횡보 판정 실패", e)
+            cs = []
+        out = {"dt": dt, "swing": sw, "consol": cs, "us_line": us_line, "rules": dtr, "market": mk}
         _save(picks_path, out)
         return out
 
     def swing_text(sw):
         import daytrade as D
         try:
-            return D.swing_text(sw, _load(APP_DIR / "rules.json", {}))
+            return D.swing_text(sw, rules_cfg())
         except Exception as e:   # 예전 형식(박스 돌파)으로 저장된 picks
             log("스윙 표시 실패", e)
             return ""
@@ -566,9 +700,11 @@ def main():
     if slot == "0730":
         import daytrade as D
         res = compute_picks()
-        txt = D.telegram_text(res["dt"], now().strftime("%m/%d %H:%M"), res["us_line"],
-                              _load(APP_DIR / "rules.json", {})).replace(
-            "🎯 [단타 후보]", "🎯 [07:30 단타 후보]") + swing_text(res["swing"])
+        rc = rules_cfg()
+        head = "\n".join(x for x in ((res.get("market") or {}).get("txt"), rc.get("_streak")) if x)
+        txt = (head + "\n\n" if head else "") + D.telegram_text(res["dt"], now().strftime("%m/%d %H:%M"), res["us_line"],
+                              rc).replace(
+            "🎯 [단타 후보]", "🎯 [07:30 단타 후보]") + swing_text(res["swing"]) + D.consol_text(res.get("consol") or [], rc)
         telegram.send(tg_token, tg_chat, txt)
 
     elif slot == "0830":

@@ -277,7 +277,8 @@ def build_picks(client, hist, stocks, themes, us_hot=None, rules=None, weekly=Tr
                 "prev_close": c, "value": m["value"], "chg": m["chg"], "vx": m["vx"],
                 "pts": cc["pts"], "trend": cc["trend"], "notes": cc["notes"],
                 "sup": cc["sup"][0] if cc["sup"] else None, "res": cc["res"][0] if cc["res"] else None,
-                "lines": [(round(v, 2), n) for v, n in cc["lines"] if 0.85 * c < v < 1.2 * c],
+                "lines": [(round(v, 2), n) for v, n in cc["lines"] if 0.85 * c < v < 1.2 * c]
+                         + [(float(df["high"].iloc[-1]), "전일 고가"), (float(df["low"].iloc[-1]), "전일 저가"), (c, "전일 종가")],
                 "target": fit(c * (1 + R["target"] / 100), up=True), "stop": fit(c * (1 - R["stop"] / 100)),
                 "overlap": m.get("overlap", []),
             })
@@ -338,7 +339,8 @@ def telegram_text(res: dict, now_str: str, us_line: str = "", cfg: dict | None =
         for p in [x for x in res["picks"] if x["theme"] == t["theme"] and not x.get("jump")]:
             star = "⭐" if p["trend"] and p["pts"] >= 2 else "·"
             ov = f" 🔗{'+'.join(p['overlap'])}" if len(p.get("overlap") or []) >= 2 else ""
-            L += K.card(f"{star} {p['role']} {p['name']} {p['prev_close']:,.0f} (전일 {p['chg']:+.1f}%){ov}",
+            ld = " 🏆주도" if p.get("leader") else ""
+            L += K.card(f"{star} {p['role']} {p['name']} {p['prev_close']:,.0f} (전일 {p['chg']:+.1f}%){ov}{ld}",
                         f"장중 🟡 신호 때 (9:05~ · 갭 +{R['gap_chase']:.0f}%↑면 추격 금지)", None, None, None, False,
                         stop_note=f"신호가 −{R['stop']:g}~{R['stop_max']:g}% (지지선 아래)" + (f" · 지지 {p['sup']:,.0f}" if p["sup"] else ""),
                         tgt_note=f"신호가 +{R['target']:g}%↑" + (f" · 저항 {p['res']:,.0f}" if p["res"] else ""),
@@ -462,7 +464,8 @@ def backtest_minutes(m: pd.DataFrame, levels=None, rules=None) -> list[dict]:
 SW = {"n_cand": 40, "min_value_eok": 30, "max_loss_krw": 50000, "unit_krw": 2_000_000}
 
 
-def swing_channel(client, hist: dict, stocks: pd.DataFrame, extra: list | None = None, rules=None) -> list[dict]:
+def swing_channel(client, hist: dict, stocks: pd.DataFrame, extra: list | None = None, rules=None,
+                  leaders: set | None = None, bear: bool = False) -> list[dict]:
     """후보(대금 상위 + 일봉 상승추세 + extra) → 채널선 위치로 🟢 지금 / ⏳ 대기. 손절 = 실선 −2%, 목표 = 바로 위 선(최대 +15%)."""
     import us_screen as US
     R = {**DT, **(rules or {})}
@@ -484,9 +487,13 @@ def swing_channel(client, hist: dict, stocks: pd.DataFrame, extra: list | None =
         except Exception:
             continue
         ps = ch["pos"]
-        if ps["st"] not in ("now", "wait"):
+        if ps["st"] not in ("now", "wait") or (bear and ps["st"] == "now"):   # 하락장 모드면 지금 매수 보류
             continue
         e, line = ps["entry"], ps["line"]
+        if len(dl) >= 200:                                                  # 200일선 아래는 안 삼
+            m200 = float(dl["close"].rolling(200).mean().iloc[-1])
+            if ch["close"] < m200 or e < m200:
+                continue
         stop = fit(max(line[1] * (1 - US.LV["stop_below"] / 100), e * 0.92))
         cap = e * (1 + US.LV["tgt_cap"] / 100)
         tgt = fit(min(ps["res1"][1], cap) if ps["res1"] else min(e + 2 * (e - stop), cap), up=True)
@@ -495,8 +502,8 @@ def swing_channel(client, hist: dict, stocks: pd.DataFrame, extra: list | None =
         out.append({"code": code, "name": stocks.loc[code, "name"] if code in stocks.index else code,
                     "kind": ps["st"], "close": ch["close"], "entry": fit(e), "stop": stop, "target": tgt,
                     "line": line, "res1": ps["res1"], "rej": ps.get("rej"), "mode": ch["rg"]["mode"].split(" (")[0],
-                    "value": df["value"].tail(20).mean() / 1e8})
-    out.sort(key=lambda x: (x["kind"] != "now", -x["value"]))
+                    "value": df["value"].tail(20).mean() / 1e8, "leader": code in (leaders or set())})
+    out.sort(key=lambda x: (x["kind"] != "now", not x["leader"], -x["value"]))
     return out[:6]
 
 
@@ -507,10 +514,10 @@ def swing_text(sw: list, cfg=None) -> str:
     L = ["", "📦 스윙 후보 (채널선 기준 · 마스 상승채널 or SJ2 실선)", ""]
     for i, x in enumerate(sw, 1):
         if x["kind"] == "now":
-            head = f"🟢 {x['name']} {x['close']:,.0f}"
+            head = f"🟢 {x['name']} {x['close']:,.0f}" + (" 🏆주도" if x.get("leader") else "")
             buy = f"{x['entry']:,.0f} 근처 (오늘) · 시가 +3% 넘으면 패스"
         else:
-            head = f"⏳ {x['name']} 지금 {x['close']:,.0f} → {x['entry']:,.0f}까지 대기" + (
+            head = f"⏳ {x['name']} 지금 {x['close']:,.0f} → {x['entry']:,.0f}까지 대기" + (" 🏆주도" if x.get("leader") else "") + (
                 f" (↓ {x['rej'][0]} 저항 맞고 밀림)" if x.get("rej") else "")
             buy = f"{x['entry']:,.0f}원 지정가 ({x['line'][0]})"
         try:
@@ -522,5 +529,75 @@ def swing_text(sw: list, cfg=None) -> str:
         L += K.card(head, buy, x["stop"], x["target"], x["entry"], False, money=money,
                     stop_note=f"{x['line'][0]} −2%", tgt_note=x["res1"][0] if x["res1"] else "",
                     why=f"{x['mode']} · {x['line'][0]} {x['line'][1]:,.0f}")
+        L.append("")
+    import guard as G
+    L += [f"📋 스윙 규칙: {G.EXIT_RULE} · 200일선 아래 종목 제외 · 🏆 = 1·3·6개월 상승률 상위 2%"]
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------- 😴 급등 후 횡보 (쿨라메기 '쉬었다 뚫을 때' · 한컴위드형)
+CS = {"spike": 30.0, "spike_win": 20, "rest_min": 4, "rest_max": 15, "hold": 0.85, "vol_drop": 0.5, "n": 4}
+
+
+def consolidation(hist: dict, stocks: pd.DataFrame, rules=None, leaders: set | None = None) -> list[dict]:
+    """최근 20일 안에 +30%↑ 급등 → 4~15일 횡보(종가가 고점 종가의 85% 위) + 거래량 절반 이하로 감소.
+    매수 = 돌파 양봉 몸통 절반과 횡보 구간 저점 중 높은 쪽(지정가) · 손절 = 횡보 저점 −2% · 목표 = 급등 고점."""
+    R = {**DT, **(rules or {})}
+    out = []
+    for code, df in hist.items():
+        if len(df) < 45 or (R["max_mcap_eok"] and stocks["시가총액"].get(code, 0) > R["max_mcap_eok"] * 2):
+            continue
+        c, o, h, l, v = (df[k].astype(float).to_numpy() for k in ("close", "open", "high", "low", "volume"))
+        n = len(c)
+        w0 = n - CS["spike_win"] - CS["rest_max"]
+        p = int(np.argmax(c[w0:])) + w0                     # 급등 고점(종가) 위치
+        rest = n - 1 - p
+        if not (CS["rest_min"] <= rest <= CS["rest_max"]):
+            continue
+        base = c[max(0, p - CS["spike_win"]):p].min()
+        if c[p] / base - 1 < CS["spike"] / 100:
+            continue
+        seg = slice(p + 1, n)
+        if c[seg].min() < c[p] * CS["hold"] or c[-1] > c[p] * 1.02:
+            continue
+        sp = slice(max(0, p - 5), p + 1)
+        if v[seg].mean() > v[sp].mean() * CS["vol_drop"]:
+            continue
+        body = c[sp] - o[sp]
+        k = int(np.argmax(body)) + max(0, p - 5)            # 돌파 양봉
+        mid = (o[k] + c[k]) / 2
+        rlo = l[seg].min()
+        entry = fit(max(mid, rlo))
+        if entry > c[-1] * 1.0:
+            entry = fit(min(c[-1], max(mid, rlo)))
+        stop = fit(rlo * 0.98)
+        tgt = fit(h[p], up=True)
+        if entry - stop <= 0 or (tgt - entry) / (entry - stop) < 1.5:
+            continue
+        out.append({"code": code, "name": stocks.loc[code, "name"] if code in stocks.index else code,
+                    "close": c[-1], "peak": c[p], "spike": (c[p] / base - 1) * 100, "rest": rest,
+                    "vol_ratio": v[seg].mean() / v[sp].mean(), "entry": entry, "stop": stop, "target": tgt,
+                    "mid": mid, "rlo": rlo, "leader": code in (leaders or set()),
+                    "value": df["value"].tail(20).mean() / 1e8})
+    out.sort(key=lambda x: (not x["leader"], -x["value"]))
+    return out[: CS["n"]]
+
+
+def consol_text(cs: list, cfg=None) -> str:
+    if not cs:
+        return ""
+    import card as K
+    L = ["", "😴 급등 후 횡보 (쉬었다 다시 갈 자리)", ""]
+    for x in cs:
+        try:
+            import sizing as SZ
+            pl = SZ.make_plan(x["entry"], x["stop"], target=x["target"], rules=cfg)
+            money = f"{pl['qty']:,}주 · 손절 시 −{pl['max_loss_krw']:,.0f}원 · 손익비 {pl['rr_net']:.1f}" if "risk" in pl else ""
+        except Exception:
+            money = ""
+        L += K.card(f"😴 {x['name']} {x['close']:,.0f}" + (" 🏆주도" if x["leader"] else ""),
+                    f"{x['entry']:,.0f}원 지정가 (돌파 양봉 절반 {x['mid']:,.0f} / 횡보 저점 {x['rlo']:,.0f})",
+                    x["stop"], x["target"], x["entry"], False, money=money, stop_note="횡보 저점 −2%",
+                    tgt_note="급등 고점", why=f"+{x['spike']:.0f}% 급등 후 {x['rest']}일 횡보 · 거래량 {x['vol_ratio'] * 100:.0f}%로 감소")
         L.append("")
     return "\n".join(L)
