@@ -54,7 +54,7 @@ def session_frac(hm: str | None = None) -> float:
     return min(max(mins, 20) / 390, 1.0)   # 장 초반 20분은 20분으로 쳐서 배수가 과하게 튀지 않게
 
 
-LB = {"chase_max": 15.0, "min_up": 2.0, "max_mcap_eok": 5000, "overlap_bonus": 0.3}   # 대장 후보: 당일 +15% 넘었거나 +2% 미만이면 제외
+LB = {"chase_max": 29.0, "min_up": 2.0, "max_mcap_eok": 5000, "overlap_bonus": 0.3}   # 대장 후보: +2% 미만이거나 상한가권(+29%↑)이면 제외 (2026-12-17: 15→29)
 
 
 def board(rank: pd.DataFrame, themes: pd.DataFrame, top: int = 8, hm: str | None = None,
