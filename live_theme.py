@@ -69,9 +69,12 @@ def board(rank: pd.DataFrame, themes: pd.DataFrame, top: int = 8, hm: str | None
     frac = session_frac(hm)
     th = themes.drop_duplicates("code").set_index("code")["theme"]
     r = rank.assign(theme=rank["code"].map(th)).dropna(subset=["theme"]).copy()
+    # 기준 대금 = 전일 거래대금(마스터) 우선. 한투 순위 API의 '평균 거래대금'은 오늘 대금과 거의 같게 와서
+    # 모든 테마가 '평소 1.1배'로 나옴 (2026-12-17 실제 화면) → 보조로만 씀
     avg = r["avg_value"] if "avg_value" in r.columns else pd.Series(float("nan"), index=r.index)
     if prev_value:
-        avg = avg.where(avg > 0, r["code"].map(prev_value) * 1e8)
+        pvs = r["code"].map(prev_value) * 1e8
+        avg = pvs.where(pvs > 0, avg)
     r["rv"] = (r["value"] / (avg * frac)).where(avg > 0)
     rvf = r["rv"].fillna(1.0).clip(0.2, 30)
     r["power"] = r["chg"].clip(lower=0, upper=R["chase_max"]) * (1 + rvf.apply(math.log2).clip(lower=0))

@@ -160,7 +160,7 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
             code = x["code"]
             if code in ep_seen or x["chg"] < 8 or x["chg"] >= 29:
                 continue
-            avg = x.get("avg_value") or (pv.get(code, 0) * 1e8)
+            avg = (pv.get(code, 0) * 1e8) or x.get("avg_value")      # 전일 대금 우선 (순위 API 평균 대금은 부정확)
             if not avg or x["value"] / (avg * frac) < 5:
                 continue
             try:
@@ -870,7 +870,7 @@ def main():
                     px = f"{pg['price']:,.0f}원 ({pg['chg']:+.2f}%)" if pg.get("price") else ""
                 lines.append(f"· {p['name']} {px}")
                 lines.append(f"   외인 {iv.get('frgn', 0):+,.0f}주 · 기관 {iv.get('orgn', 0):+,.0f}주 · "
-                             f"프로그램 {pg.get('amt', 0) / 100:+,.1f}억")
+                             f"프로그램 {pg.get('amt', 0) / 1e8:+,.1f}억")
         for who, lab in (("1", "외국인"), ("2", "기관")):
             try:
                 df = flow_rank(client, who, "0000", 10)
