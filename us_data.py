@@ -61,6 +61,14 @@ def us_bars(client, symb: str, exch: str = "NAS", gubn: str = "0", n: int = 300)
                 "volume": [_num(r.get("tvol")) for r in rows], "value": [_num(r.get("tamt")) for r in rows],
             }).drop_duplicates("date").set_index("date").sort_index()
             return df.tail(n)
+    # 한투에서 못 받으면 yfinance 예비 시세 (2026-12-18)
+    try:
+        import os
+        if not os.environ.get("NO_FALLBACK"):
+            import fallback
+            return fallback.us_chart(symb, gubn, n)
+    except Exception:
+        pass
     return pd.DataFrame()
 
 

@@ -45,3 +45,12 @@ def send_file(token: str, chat_id: str, filename: str, data: bytes, caption: str
     j = r.json()
     if not j.get("ok"):
         raise RuntimeError(f"텔레그램 파일 전송 실패: {j.get('description')}")
+
+
+def get_updates(token: str, offset: int = 0) -> list:
+    """봇이 받은 새 메시지 (명령어 처리용)."""
+    prm = {"timeout": 0}
+    if offset:
+        prm["offset"] = offset
+    r = requests.get(API.format(token.strip(), "getUpdates"), params=prm, timeout=20).json()
+    return r.get("result", []) if r.get("ok") else []

@@ -112,6 +112,10 @@ class KISClient:
 
     # ---------------- 공통 GET ----------------
     def get(self, path: str, tr_id: str, params: dict, tr_cont: str = "") -> dict:
+        # 한투 서버 접속이 끊기면(접속 시간 초과) 한 번에 90초씩 붙잡혀 감시 전체가 멈춤 (2026-12-18 14:01)
+        # → 접속 5초 제한 · 연속 3번 접속 실패하면 60초 동안은 바로 실패 처리(빨리 다음으로)
+        if time.time() < getattr(self, "_down_until", 0):
+            raise KISError("한투 서버 접속 안 됨 (잠시 뒤 자동 재시도)")
         last_err = ""
         for attempt in range(6):
             self.limiter.wait()
@@ -125,10 +129,19 @@ class KISClient:
                 "custtype": "P",
             }
             try:
-                r = self.session.get(self.base + path, headers=headers, params=params, timeout=15)
+                r = self.session.get(self.base + path, headers=headers, params=params, timeout=(5, 15))
                 j = r.json()
+                self._conn_fail = 0
+            except (requests.ConnectionError, requests.Timeout) as e:
+                last_err = "한투 서버 접속 시간 초과"
+                self._conn_fail = getattr(self, "_conn_fail", 0) + 1
+                if self._conn_fail >= 3:
+                    self._down_until = time.time() + 60
+                    raise KISError("한투 서버 접속 안 됨 (1분 뒤 자동 재시도)")
+                time.sleep(1.0 * (attempt + 1))
+                continue
             except (requests.RequestException, ValueError) as e:
-                last_err = str(e)
+                last_err = str(e)[:120]
                 time.sleep(0.5 * (attempt + 1))
                 continue
             if j.get("rt_cd") == "0":
@@ -200,7 +213,22 @@ class KISClient:
         return df[df.index.strftime("%H%M%S") >= frm]
 
     def daily_chart(self, code: str, start: str, end: str, period: str = "D") -> pd.DataFrame:
-        """일봉(period=D)·주봉(W). 한 번에 최대 100건(최신부터). start/end: YYYYMMDD"""
+        """일봉(D)·주봉(W)·월봉(M). 한투가 안 되면 무료 예비 시세(fallback.py)로 대신."""
+        try:
+            return self._daily_chart(code, start, end, period)
+        except KISError as e:
+            if os.environ.get("NO_FALLBACK"):
+                raise
+            try:
+                import fallback
+                df = fallback.kr_chart(code, start, end, period)
+                if len(df):
+                    return df
+            except Exception:
+                pass
+            raise e
+
+    def _daily_chart(self, code: str, start: str, end: str, period: str = "D") -> pd.DataFrame:
         j = self.get(
             "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
             "FHKST03010100",

@@ -602,3 +602,29 @@ def consol_text(cs: list, cfg=None) -> str:
                     tgt_note="급등 고점", why=f"+{x['spike']:.0f}% 급등 후 {x['rest']}일 횡보 · 거래량 {x['vol_ratio'] * 100:.0f}%로 감소")
         L.append("")
     return "\n".join(L)
+
+
+# ---------------------------------------------------------------- /check 국장 종목 (채널선·자리·손절·목표)
+def kr_check_text(client, code: str, name: str = "") -> str:
+    import us_screen as US
+    t = date.today()
+    d = client.daily_chart(code, (t - timedelta(days=200)).strftime("%Y%m%d"), t.strftime("%Y%m%d"))
+    if d is None or d.empty:
+        return f"🔎 {code}: 시세 없음"
+    dl = daily_long(client, code, d)
+    ch = channel_lines(dl, weekly_hist(client, code), monthly_hist(client, code))
+    c, rg, ps = ch["close"], ch["rg"], ch["pos"]
+    L = [f"🔎 {name or code} {c:,.0f}원 ({dl.index[-1]:%m/%d})", f"판정: {rg['mode']}", ""]
+    near = sorted([(v, n, "━") for n, v in rg["solid"]] + [(v, n, "┄") for n, v in rg["mid"]], reverse=True)
+    L += [f"  {k} {n}: {v:,.0f}" + ("  ← 지금" if abs(v / c - 1) < 0.01 else "") for v, n, k in near if 0.6 * c < v < 1.6 * c]
+    kor = {"now": "🟢 실선 지지 자리", "wait": "⏳ 실선까지 대기", "mid": "✖ 중앙 점선(지지 약함)", "far": "✖ 지지 실선에서 멂"}
+    L += ["", f"위치: {kor.get(ps['st'], ps['st'])}" + (f" · 위 {ps['rej'][0]} {ps['rej'][1]:,.0f} 저항 맞고 밀림" if ps.get("rej") else "")]
+    if ps["st"] in ("now", "wait"):
+        e, line = ps["entry"], ps["line"][1]
+        stop = fit(max(line * 0.98, e * 0.92))
+        tgt = fit(min(ps["res1"][1], e * 1.15), up=True) if ps["res1"] else None
+        L += [f"🟢 매수  {fit(e):,.0f}" + (" 근처" if ps["st"] == "now" else " 지정가") + f" ({ps['line'][0]})",
+              f"🛑 손절  {stop:,.0f} ({(stop / e - 1) * 100:+.1f}%)"]
+        if tgt:
+            L.append(f"🎯 목표  {tgt:,.0f} ({(tgt / e - 1) * 100:+.1f}%) · {ps['res1'][0]}")
+    return "\n".join(L)

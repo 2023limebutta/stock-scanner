@@ -184,7 +184,9 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                     far = (x["price"] / orb - 1) * 100
                     L += [f"🟢 매수  첫 5분봉 고가 {orb:,.0f} 돌파 시" + (f" (지금 {far:+.1f}% 위 · 추격 말고 {orb:,.0f} 근처 눌림 대기)" if far > 3 else ""),
                           f"🛑 손절  당일 저가 {lo:,.0f} ({(lo / orb - 1) * 100:+.1f}%)"]
-                L.append("📌 호재 확인 필수 (뉴스·공시) · 책의 '터진 첫날' 자리")
+                nw = news(code)
+                L += nw or ["📰 오늘 공시·뉴스 못 찾음 — 호재 직접 확인 필수"]
+                L.append("📌 책의 '터진 첫날' 자리 (호재가 있어야 성립)")
                 telegram.send(tok, chat, "\n".join(L))
             except Exception as e:
                 log("장기 돌파 확인 실패", code, e)
@@ -327,9 +329,31 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
                  + (f" · 🔗{'+'.join(lead['overlap'])}" if len(lead.get("overlap") or []) >= 2 else "")
                  + (f"  (← {oldn})" if oldn else "")]
                 + ([" · ".join(f"{r['name']} {r['chg']:+.1f}%" for r in others)] if others else [])
-                + ["→ 눌림 오면 🟡 매수 대기 알림"]))
+                + news(lead["code"]) + ["→ 눌림 오면 🟡 매수 대기 알림"]))
 
     why: dict = {}                 # 종목 → 지금 매수 신호가 안 나는 이유 (매시 정각 현황 보고용)
+    cmd_t = {"t": 0.0}
+    try:
+        from dart import Dart
+        dart_ = Dart(os.environ.get("DART_KEY", ""), data_dir)
+    except Exception:
+        dart_ = None
+
+    def news(code, k=2):
+        """오늘 공시(DART) → 뉴스(네이버) 제목 k개 — 🔄·🚀 알림에 '왜 오르는지' 붙임."""
+        import close_report as CR
+        day = now().strftime("%Y%m%d")
+        out = []
+        try:
+            out += ["📑 " + t for t in CR.dart_today(dart_, code, day, k)]
+        except Exception:
+            pass
+        if len(out) < k:
+            try:
+                out += ["📰 " + t[:60] for t in CR.naver_news(code, day, k - len(out))]
+            except Exception:
+                pass
+        return out[:k]
     diag = {"hour": hm()[:2], "relive_err": "", "top": []}
 
     def report():
@@ -345,6 +369,13 @@ def live_loop(client, telegram, tok, chat, saved, data_dir):
 
     while hm() < end:
         t0 = time.time()
+        if time.time() - cmd_t["t"] >= 90:          # 텔레그램 /check 명령어
+            cmd_t["t"] = time.time()
+            try:
+                import commands as CMD
+                CMD.process(client, tok, chat, data_dir, log)
+            except Exception as e:
+                log("명령어 처리 실패", e)
         if hm()[:2] != diag["hour"] and hm() >= "1000":
             diag["hour"] = hm()[:2]
             try:
@@ -623,11 +654,20 @@ def main():
     if slot_key in day["slots"] and not force_run:
         log("이미 보냄 — 중복 실행 건너뜀")
         return
-    if slot.lower().startswith("check"):  # 예: slot = "check CPRT" → 마스·SJ2 레벨을 텔레그램으로 (TradingView 대조용)
+    try:   # 텔레그램 /check 명령어 (매 실행마다 확인)
+        import commands as CMD
+        CMD.process(client, tg_token, tg_chat, data_dir, log)
+    except Exception as e:
+        log("명령어 처리 실패", e)
+    if slot.lower().startswith("check"):  # 예: slot = "check CPRT 005930" → 레벨을 텔레그램으로 (TradingView 대조용)
         import us_screen as USC
         for sym in slot.split()[1:]:
             try:
-                telegram.send(tg_token, tg_chat, USC.check_text(client, sym.upper()))
+                if sym.isdigit() and len(sym) == 6:
+                    import daytrade as DT_
+                    telegram.send(tg_token, tg_chat, DT_.kr_check_text(client, sym))
+                else:
+                    telegram.send(tg_token, tg_chat, USC.check_text(client, sym.upper()))
             except Exception as e:
                 telegram.send(tg_token, tg_chat, f"🔎 {sym} 레벨 계산 실패: {e}")
         return
@@ -857,7 +897,7 @@ def main():
                     pg = program_flow(client, p["code"])
                     iv = investor_estimate(client, p["code"])
                 except Exception as e:
-                    lines.append(f"· {p['name']}: 조회 실패 {e}")
+                    lines.append(f"· {p['name']}: 조회 실패 ({str(e)[:40]})")
                     continue
                 try:
                     q = client.price(p["code"])  # 통합 현재가 (앱과 같은 기준)
@@ -879,7 +919,7 @@ def main():
                 lines += [f"{i}. {r['name']} {r[col] / 100:+,.0f}억 ({r['chg']:+.1f}%)"
                           for i, (_, r) in enumerate(df.head(5).iterrows(), 1)]
             except Exception as e:
-                lines.append(f"\n[{lab}] 조회 실패: {e}")
+                lines.append(f"\n[{lab}] 조회 실패 ({str(e)[:40]})")
         telegram.send(tg_token, tg_chat, "\n".join(lines))
 
     day["slots"].append(slot_key)
@@ -887,16 +927,41 @@ def main():
     log("텔레그램 전송 완료", slot_key)
 
 
+NAMES = {"0730": "07:30 단타 후보", "0830": "08:30 예상체결", "live": "장중 단타 감시", "close": "장마감 리포트",
+         "us": "미장 리포트", "us_live": "미장 중간 점검", "us_screen": "미장 스캔"}
+
+
+def _net_err(e) -> bool:
+    t = str(e)
+    return any(k in t for k in ("timed out", "접속", "Connection", "Max retries", "재시도 초과"))
+
+
 if __name__ == "__main__":
     try:
-        main()
+        try:
+            main()
+        except Exception as e1:
+            # 한투 서버 접속이 잠깐 끊긴 경우(12/18 14:01·15:46) → 3분 쉬고 한 번 더
+            if not _net_err(e1) or os.environ.get("NO_RETRY"):
+                raise
+            traceback.print_exc()
+            log("한투 접속 문제 — 3분 뒤 한 번 더 시도")
+            time.sleep(180)
+            main()
     except Exception as e:
         traceback.print_exc()
         tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
         if tok and chat:
             try:
                 import telegram
-                telegram.send(tok, chat, f"❌ 장전 리포트 실패: {e}\n(GitHub Actions 실행 기록 확인)")
+                slot_ = (os.environ.get("SLOT") or "").strip()
+                what = NAMES.get(slot_, f"'{slot_ or '자동'}' 실행")
+                if _net_err(e):
+                    msg = (f"⚠ {what} 실패 — 한투 서버 접속이 안 됨 (3분 뒤 재시도도 실패)\n"
+                           "한투 쪽 장애일 가능성이 큼 · 다음 정시 실행 때 자동으로 다시 돎")
+                else:
+                    msg = f"❌ {what} 실패: {str(e)[:200]}\n(GitHub Actions 실행 기록 확인)"
+                telegram.send(tok, chat, msg)
             except Exception:
                 pass
         sys.exit(1)

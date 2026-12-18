@@ -77,7 +77,8 @@ def analyze(daily: pd.DataFrame, weekly: pd.DataFrame | None, monthly: pd.DataFr
 
 
 def fetch(client, sym, exch, demo, n_daily=400, n_weekly=520, n_monthly=200):
-    d = get_bars(client, sym, exch, "0", n_daily, demo)
+    from us_screen import complete_only
+    d = complete_only(get_bars(client, sym, exch, "0", n_daily, demo))   # 안 끝난 오늘(뉴욕) 봉 제외
     w = get_bars(client, sym, exch, "1", n_weekly, demo)
     m = get_bars(client, sym, exch, "2", n_monthly, demo)
     return sym, d, (w, m)
@@ -185,7 +186,8 @@ def etf_top(client, data_dir, demo=False, max_n: int = 4000, min_value: float = 
     master = master.head(max_n)
 
     def one(r):
-        d = get_bars(client, r.symbol, r.exch, "0", 30, demo)
+        from us_screen import complete_only
+        d = complete_only(get_bars(client, r.symbol, r.exch, "0", 30, demo))
         return r.symbol, r.name, d
 
     rows = []
