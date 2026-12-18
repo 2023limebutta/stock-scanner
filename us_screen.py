@@ -281,6 +281,20 @@ def candles(d: pd.DataFrame) -> dict:
     return {"out": why_out, "in": why_in, "normal": normal}
 
 
+def label(reason: str) -> str:
+    """탈락 사유를 사람이 읽는 말로 (N/N 같은 표시 제거)."""
+    r = re.sub(r"^\d\d/\d\d ", "", reason)
+    if r.startswith("20일 중 음봉"):
+        return f"20일 중 음봉 {C['bear20']}개 이상"
+    if r.startswith("매물대 점"):
+        return "현재가 근처 매물대 부족"
+    if r.startswith("큰 양봉 뒤 음봉"):
+        return "큰 양봉 뒤 음봉 너무 많음"
+    if "데이터" in r:
+        return "데이터 1년 미만"
+    return re.sub(r" · 이후.*", "", r)
+
+
 def screen_one(d: pd.DataFrame, how: str) -> dict | None:
     if d is None or len(d) < 210:
         return {"reason": "데이터 1년 미만"}
@@ -292,14 +306,18 @@ def screen_one(d: pd.DataFrame, how: str) -> dict | None:
     if val.tail(20).mean() < C["min_value"]:
         return {"reason": "20일 대금 < $2,000만"}
     v5 = val.tail(5).mean()
+    # 캔들·매물대에서 떨어져도 ⏳ 대기(지정가) 후보로는 남김 (2026-12-17)
+    pool = {"close": p, "chg": (p / c.iloc[-2] - 1) * 100, "v5": v5, "hi5": float(d["high"].tail(5).max()),
+            "ma200": float(c.rolling(200).mean().iloc[-1]), "zone": {"lo": None, "hi": None, "n": 0},
+            "sup": None, "res": None}
     cd = candles(d)
     if cd["out"]:
-        return {"reason": cd["out"][0]}
+        return {"reason": cd["out"][0], "pool": pool}
     if not cd["in"]:
-        return {"reason": "통과 캔들 패턴 없음"}
+        return {"reason": "통과 캔들 패턴 없음", "pool": pool}
     z = zone_check(zone_points(d.tail(252), how), p)
     if not z["ok"]:
-        return {"reason": f"매물대 점 {z['n']}개 (최다 {z['peak']})"}
+        return {"reason": f"매물대 점 {z['n']}개 (최다 {z['peak']})", "pool": pool}
     tf = trend_fib(d.tail(252))      # (참고용) 단순 되돌림 — 2026-12-16부터 통과 판정엔 안 씀. 마스 채널·SJ2 채널로 판정
     import sj2
     try:
@@ -442,8 +460,9 @@ def text(rows, n_univ, n_data, how, session) -> str:
         for i, (sym, name, sec, r) in enumerate(now_[:C["top"]], 1):
             L += one(i, sym, r, "now") + [""]
     if wait:
-        L += ["⏳ 대기 — 실선까지 눌리면 지정가", ""]
-        for i, (sym, name, sec, r) in enumerate(wait[:C["top"]], 1):
+        L += [f"⏳ 대기 — 실선까지 눌리면 지정가 (대금 상위 {min(len(wait), C.get('wait_show', 8))}개" +
+              (f" · 전체 {len(wait)}개는 CSV" if len(wait) > C.get("wait_show", 8) else "") + ")", ""]
+        for i, (sym, name, sec, r) in enumerate(wait[:C.get("wait_show", 8)], 1):
             L += one(i, sym, r, "wait") + [""]
     L += ["📋 공통 규칙",
           "· 손절은 종가 기준 → 다음 시가 매도",
@@ -498,7 +517,7 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
         except Exception:
             return r, None
 
-    rows, n_data, session, reasons, rets = [], 0, None, {}, {}
+    rows, n_data, session, reasons, rets, pool = [], 0, None, {}, {}, []
     with ThreadPoolExecutor(6) as ex:
         for k, (r, d) in enumerate(ex.map(one, u.itertuples()), 1):
             if k % 500 == 0:
@@ -514,8 +533,10 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
                 res["ma200"] = float(d["close"].rolling(200).mean().iloc[-1]) if len(d) >= 200 else None
                 rows.append((r.symbol, r.name, r.sector, res))
             elif res:
-                key = re.sub(r"^\d\d/\d\d ", "", re.sub(r"[\d.]+", "N", res["reason"]))
+                key = label(res["reason"])
                 reasons[key] = reasons.get(key, 0) + 1
+                if res.get("pool"):
+                    pool.append((r.symbol, r.name, r.sector, res["pool"], d))
     rows.sort(key=lambda x: -x[3]["v5"])
     log(f"캔들·매물대 통과 {len(rows)} → 채널 판정 (주봉·월봉 받는 중)")
     exch_of = {x.symbol: x.exch for x in u.itertuples()}
@@ -576,6 +597,28 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
                 reasons["위 저항까지 공간 부족(손익비<1.5)"] = reasons.get("위 저항까지 공간 부족(손익비<1.5)", 0) + 1
                 continue
             kept.append((sym, name, sec, r))
+    # ⏳ 대기 후보 (캔들 조건 없이): 대금 상위 pool_n 종목 중 200일선 위 + 지지 실선 +3~10% (또는 실선 근처) 
+    pool.sort(key=lambda x: -x[3]["v5"])
+    pool = [x for x in pool if x[3]["ma200"] and x[3]["close"] > x[3]["ma200"]][: C.get("pool_n", 150)]
+    log(f"⏳ 대기 후보 채널 판정 {len(pool)}종목")
+    n_pool = 0
+    with ThreadPoolExecutor(4) as ex:
+        for (sym, name, sec, r), rg in ex.map(chan, [(a, b, c_, r_) for a, b, c_, r_, _ in pool]):
+            if not rg or not rg["solid"]:
+                continue
+            ps = locate(r["close"], rg, r["hi5"])
+            if ps["st"] == "now":                       # 캔들 근거 없으니 '지금'이 아니라 실선 지정가로
+                ps = dict(ps, st="wait", entry=ps["line"][1], dist=(r["close"] / ps["line"][1] - 1) * 100)
+            if ps["st"] != "wait" or ps["entry"] < r["ma200"]:
+                continue
+            r.update(pos=ps, regime=rg["mode"].split(" (")[0], regime_full=rg["mode"], leader=sym in lead,
+                     tf={"up": False, "levels": {}, "retr": 9, "hi": 0}, pattern="캔들 조건 미충족 → 지정가만", pool=True)
+            r["plan"] = plan(r, PLAN_CFG)
+            if r["plan"]["rr_net"] < LV["rr_min"]:
+                continue
+            kept.append((sym, name, sec, r))
+            n_pool += 1
+    log(f"⏳ 대기 후보 {n_pool}개 추가")
     kept.sort(key=lambda x: (not x[3]["leader"], -x[3]["v5"]))
     rows = kept
     log(f"통과 {len(rows)} · 탈락 사유 상위 {sorted(reasons.items(), key=lambda x: -x[1])[:8]}")
@@ -607,10 +650,11 @@ def run(r2000=False, sectors=None, how="sj2", demo=False, send=True, refresh=Fal
     if send and tok and chat:
         import telegram
         telegram.send(tok, chat, txt)
-        try:
-            telegram.send_file(tok, chat, out.name, out.read_bytes(), f"미장 스캔 {len(rows)}종목")
-        except Exception:
-            pass
+        if rows:
+            try:
+                telegram.send_file(tok, chat, out.name, out.read_bytes(), f"미장 스캔 {len(rows)}종목")
+            except Exception:
+                pass
     return rows, txt
 
 
